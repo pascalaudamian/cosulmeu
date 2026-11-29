@@ -2,15 +2,17 @@
 // Manager complet pentru descărcare, parsare, deduplicare, potrivire, staging și publicare oferte de catalog
 
 import crypto from 'crypto';
+import * as cheerio from 'cheerio';
 import {
   CatalogDocument,
   CatalogExtractedOffer,
+  CatalogFormat,
   CatalogImportRun,
   CatalogImportError,
   CatalogSource
 } from './catalogTypes.js';
 import { CatalogDownloader } from './CatalogDownloader.js';
-import { CatalogParserEngine, RawParsedOffer } from './CatalogParserEngine.js';
+import { CatalogParserEngine, ParseResult, RawParsedOffer } from './CatalogParserEngine.js';
 import { ProductMatcher } from '../../services/ProductMatcher.js';
 import { StorageService } from '../../services/StorageService.js';
 import { DatabaseService, isPostgresConfigured, getPool } from '../../db/index.js';
@@ -152,261 +154,224 @@ export class CatalogStagingManager {
     };
   }
 
-  /**
-   * Execută fluxul complet de procesare pentru un document de catalog.
-   * Dacă documentul/catalogul nu este disponibil sau nu returnează oferte,
-   * încearcă automat fallback-ul pe pagina web oficială a retailerului.
-   */
-  static async executeImportForDocument(
-    document: CatalogDocument,
-    options: { autoPublishValidated?: boolean; websiteUrl?: string; disableSyntheticFallback?: boolean } = {}
-  ): Promise<{ run: CatalogImportRun; offers: CatalogExtractedOffer[]; usedWebsiteFallback?: boolean; resolvedUrl?: string; error?: string }> {
-    const startedAt = new Date().toISOString();
-    const runId = `run-${document.retailerId}-${Date.now()}`;
-    const startTime = Date.now();
-    const errors: string[] = [];
+  private static detectEffectiveFormat(
+    docFormat: CatalogFormat,
+    contentType?: string,
+    buf?: Buffer,
+    fileName?: string
+  ): CatalogFormat {
+    if (buf && buf.length >= 5) {
+      const pdfSig = buf.subarray(0, 16).toString('latin1').trimStart();
+      if (pdfSig.startsWith('%PDF-')) {
+        return 'pdf';
+      }
 
-    // 1. Inițializare rulare
-    const importRun: CatalogImportRun = {
-      id: runId,
-      documentId: document.id,
-      sourceId: document.sourceId,
-      retailerId: document.retailerId,
-      startedAt,
-      status: 'running',
-      totalRawExtracted: 0,
-      autoMatchedCount: 0,
-      needsReviewCount: 0,
-      publishedCount: 0,
-      rejectedCount: 0,
-      errors: []
-    };
-
-    StorageService.addCatalogImportRun(importRun);
-    StorageService.updateCatalogDocument(document.id, {
-      downloadStatus: 'downloading',
-      updatedAt: new Date().toISOString()
-    });
-
-    const storeInfo = options.websiteUrl
-      ? { name: document.retailerId.toUpperCase(), websiteUrl: options.websiteUrl }
-      : await this.resolveStoreWebsiteUrl(document.retailerId);
-
-    const configuredSources = [
-      ...StorageService.getCatalogSources().filter(s => s.retailerId === document.retailerId),
-      ...(await DatabaseService.getCatalogSources(document.retailerId).catch(() => [] as CatalogSource[]))
-    ];
-
-    const allowedDomains = Array.from(new Set([
-      this.extractDomain(storeInfo.websiteUrl),
-      ...configuredSources.map(s => this.extractDomain(s.catalogUrl))
-    ].filter((d): d is string => Boolean(d))));
-
-    const detectEffectiveFormat = (docFormat: CatalogDocument['format'], contentType?: string, buf?: Buffer) => {
-      if (docFormat === 'pdf' && buf) {
-        const ct = (contentType || '').toLowerCase();
-        const head = buf.subarray(0, 512).toString('utf-8').trim().toLowerCase();
+      if (buf.length >= 12) {
+        if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image';
         if (
-          !head.startsWith('%pdf') &&
-          (ct.includes('text/html') || head.startsWith('<!doctype') || head.startsWith('<html') || head.includes('<body'))
+          buf[0] === 0x89 &&
+          buf[1] === 0x50 &&
+          buf[2] === 0x4e &&
+          buf[3] === 0x47 &&
+          buf[4] === 0x0d &&
+          buf[5] === 0x0a &&
+          buf[6] === 0x1a &&
+          buf[7] === 0x0a
         ) {
-          return 'html' as const;
+          return 'image';
+        }
+        const gifSig = buf.subarray(0, 6).toString('ascii');
+        if (gifSig === 'GIF87a' || gifSig === 'GIF89a') return 'image';
+        if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+          return 'image';
+        }
+        if (buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+          const brand = buf.subarray(8, 12).toString('ascii');
+          if (brand === 'avif' || brand === 'avis' || brand === 'mif1' || brand === 'heic') return 'image';
         }
       }
-      return docFormat;
+    }
+
+    const ct = (contentType || '').toLowerCase();
+    const head = buf ? buf.subarray(0, 1024).toString('utf-8').trim().toLowerCase() : '';
+    const ext = (fileName || '').toLowerCase().split('.').pop() || '';
+
+    if (ct.includes('application/pdf') || ext === 'pdf') {
+      if (head && !head.startsWith('%pdf') && (head.startsWith('<!doctype') || head.startsWith('<html') || head.includes('<body'))) {
+        return 'html';
+      }
+      if (head && !head.startsWith('%pdf') && (head.startsWith('{') || head.startsWith('['))) {
+        return 'api';
+      }
+      return 'pdf';
+    }
+
+    if (ct.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp', 'avif', 'gif'].includes(ext)) {
+      return 'image';
+    }
+
+    if (ct.includes('application/json') || ct.includes('+json') || ext === 'json') {
+      return docFormat === 'json' ? 'json' : 'api';
+    }
+
+    if (
+      (head.startsWith('{') || head.startsWith('[')) &&
+      !head.includes('<!doctype') &&
+      !head.includes('<html')
+    ) {
+      return docFormat === 'json' ? 'json' : 'api';
+    }
+
+    if (ct.includes('text/html') || ct.includes('application/xhtml') || ext === 'html' || ext === 'htm') {
+      return 'html';
+    }
+
+    if (head.startsWith('<!doctype') || head.startsWith('<html') || head.includes('<body')) {
+      return 'html';
+    }
+
+    if ((ct.includes('xml') && !ct.includes('html')) || ext === 'xml' || head.startsWith('<?xml')) {
+      return 'xml';
+    }
+
+    if (ct.includes('text/csv') || ct.includes('application/csv') || ext === 'csv') {
+      return 'csv';
+    }
+
+    if (ext === 'xlsx' || ct.includes('spreadsheetml')) {
+      return 'xlsx';
+    }
+
+    return docFormat;
+  }
+
+  private static getAcceptHeaderForFormat(format?: string): string {
+    if (format === 'api' || format === 'json') {
+      return 'application/json, text/plain, */*;q=0.8';
+    }
+    if (format === 'pdf') {
+      return 'application/pdf, text/html, */*;q=0.8';
+    }
+    if (format === 'xml') {
+      return 'application/xml, text/xml, */*;q=0.8';
+    }
+    if (format === 'csv') {
+      return 'text/csv, text/plain, */*;q=0.8';
+    }
+    return 'text/html,application/xhtml+xml,application/xml,application/pdf,application/json,*/*;q=0.8';
+  }
+
+  private static extractSameOriginPromoLinks(html: string, baseUrl: string): { promoLinks: string[]; pdfLinks: string[] } {
+    const promoLinks: string[] = [];
+    const pdfLinks: string[] = [];
+    try {
+      const originHost = new URL(baseUrl).hostname.replace(/^www\./, '').toLowerCase();
+      const baseNormalized = baseUrl.trim().replace(/\/+$/, '');
+      const $ = cheerio.load(html);
+      $('a[href], iframe[src], embed[src], [data-pdf], [data-url]').each((_, el) => {
+        const rawHref = (
+          $(el).attr('href') ||
+          $(el).attr('src') ||
+          $(el).attr('data-pdf') ||
+          $(el).attr('data-url') ||
+          ''
+        ).trim();
+        if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('javascript:') || rawHref.startsWith('mailto:')) {
+          return;
+        }
+        try {
+          const resolved = new URL(rawHref, baseUrl).toString();
+          const resolvedNorm = resolved.replace(/\/+$/, '');
+          if (resolvedNorm === baseNormalized) return;
+          const safety = validatePublicHttpUrl(resolved);
+          if (!safety.safe || !safety.normalizedUrl) return;
+          const resolvedHost = new URL(safety.normalizedUrl).hostname.replace(/^www\./, '').toLowerCase();
+          const isSameOrigin = resolvedHost === originHost || resolvedHost.endsWith(`.${originHost}`);
+          if (/\.pdf(\?|$)/i.test(safety.normalizedUrl)) {
+            if (!pdfLinks.includes(safety.normalizedUrl)) pdfLinks.push(safety.normalizedUrl);
+          } else if (
+            isSameOrigin &&
+            /\/(oferte|promotii|reduceri|cataloage|super-pret|mega-promotia|revista|brosura|flyer|campaign|special)/i.test(safety.normalizedUrl)
+          ) {
+            if (!promoLinks.includes(safety.normalizedUrl)) promoLinks.push(safety.normalizedUrl);
+          }
+        } catch {}
+      });
+    } catch {}
+    return { promoLinks, pdfLinks };
+  }
+
+  private static async ensureSyntheticSource(
+    retailerId: string,
+    sourceId: string,
+    options: { name: string; catalogUrl: string; format: CatalogFormat; legalStatusNotice: string }
+  ): Promise<CatalogSource> {
+    const existingLocal = StorageService.getCatalogSources();
+    const foundLocal = existingLocal.find(s => s.id === sourceId);
+    if (foundLocal) {
+      if (isPostgresConfigured()) {
+        try {
+          await DatabaseService.saveCatalogSource(foundLocal);
+        } catch {}
+      }
+      return foundLocal;
+    }
+
+    if (isPostgresConfigured()) {
+      try {
+        const dbSources = await DatabaseService.getCatalogSources(retailerId);
+        const foundDb = dbSources.find(s => s.id === sourceId);
+        if (foundDb) {
+          StorageService.saveCatalogSources([...existingLocal, foundDb]);
+          return foundDb;
+        }
+      } catch {}
+    }
+
+    const storeInfo = await this.resolveStoreWebsiteUrl(retailerId);
+    const source: CatalogSource = {
+      id: sourceId,
+      retailerId,
+      retailerName: storeInfo.name,
+      name: options.name,
+      catalogUrl: options.catalogUrl,
+      format: options.format,
+      status: 'active',
+      updateFrequencyDays: 7,
+      authRequired: false,
+      legalStatusNotice: options.legalStatusNotice
     };
 
-    // 2. Descărcare document principal cu protecție SSRF
-    let downloadRes = await CatalogDownloader.downloadCatalog(document.documentUrl, {
-      timeoutMs: 20000,
-      maxRetries: 1,
-      additionalAllowedDomains: allowedDomains
-    });
-
-    let parseRes: Awaited<ReturnType<typeof CatalogParserEngine.parseCatalog>> | null = null;
-    let usedWebsiteFallback = false;
-    let resolvedUrl = downloadRes.finalUrl || document.documentUrl;
-
-    if (downloadRes.ok && downloadRes.data) {
-      const effectiveFormat = detectEffectiveFormat(document.format, downloadRes.contentType, downloadRes.data);
-      parseRes = await CatalogParserEngine.parseCatalog(downloadRes.data, effectiveFormat, document.retailerId, resolvedUrl);
+    StorageService.saveCatalogSources([...existingLocal, source]);
+    if (isPostgresConfigured()) {
+      try {
+        await DatabaseService.saveCatalogSource(source);
+      } catch {}
     }
+    return source;
+  }
 
-    // 2b. Fallback automat pe pagina web a retailerului când catalogul lipsește, dă eroare sau nu are oferte/produse
-    const needsWebFallback =
-      !downloadRes.ok ||
-      !downloadRes.data ||
-      !parseRes ||
-      (parseRes.offers.length === 0 && (parseRes.products?.length || 0) === 0);
-
-    if (needsWebFallback) {
-      const primaryFailure =
-        downloadRes.error ||
-        parseRes?.error ||
-        'Catalogul principal nu a returnat oferte disponibile.';
-
-      const webFallbackUrls = CatalogSourceDiscovery.getRetailerWebFallbackUrls(
-        document.retailerId,
-        storeInfo.websiteUrl,
-        [document.documentUrl]
-      );
-
-      let bestProductOnlyDownload: typeof downloadRes | null = null;
-      let bestProductOnlyParse: typeof parseRes | null = null;
-      let bestProductOnlyUrl: string | null = null;
-
-      for (const webUrl of webFallbackUrls) {
-        const webRes = await CatalogDownloader.downloadCatalog(webUrl, {
-          timeoutMs: 12000,
-          maxRetries: 1,
-          additionalAllowedDomains: allowedDomains
-        });
-        if (!webRes.ok || !webRes.data) continue;
-
-        const webParse = await CatalogParserEngine.parseCatalog(webRes.data, 'html', document.retailerId, webRes.finalUrl || webUrl);
-        if (webParse.offers.length > 0) {
-          downloadRes = webRes;
-          parseRes = webParse;
-          usedWebsiteFallback = true;
-          resolvedUrl = webRes.finalUrl || webUrl;
-          errors.push(`Catalog indisponibil (${primaryFailure}); import executat din pagina web a retailerului (${webUrl}).`);
-          break;
-        }
-        if ((webParse.products?.length || 0) > 0 && !bestProductOnlyParse) {
-          bestProductOnlyDownload = webRes;
-          bestProductOnlyParse = webParse;
-          bestProductOnlyUrl = webRes.finalUrl || webUrl;
-        }
-      }
-
-      if (!usedWebsiteFallback && bestProductOnlyDownload && bestProductOnlyParse) {
-        downloadRes = bestProductOnlyDownload;
-        parseRes = bestProductOnlyParse;
-        usedWebsiteFallback = true;
-        resolvedUrl = bestProductOnlyUrl || document.documentUrl;
-        errors.push(`Catalog indisponibil (${primaryFailure}); produse extrase din pagina web a retailerului (${resolvedUrl}).`);
-      }
-    }
-
-    // 2c. Fallback sintetic controlat pentru medii izolate (doar dacă nici catalogul, nici paginile web nu au răspuns)
-    if ((!downloadRes.ok || !downloadRes.data) && !options.disableSyntheticFallback) {
-      const fallback = this.getFallbackCatalogContent(document.retailerId, document.format);
-      if (fallback) {
-        const buf = Buffer.isBuffer(fallback) ? fallback : Buffer.from(fallback, 'utf-8');
-        downloadRes = {
-          ok: true,
-          data: buf,
-          text: typeof fallback === 'string' ? fallback : fallback.toString('utf-8'),
-          contentType: document.format === 'html' ? 'text/html' : 'application/pdf',
-          sha256: crypto.createHash('sha256').update(buf).digest('hex'),
-          fileSizeBytes: buf.length
-        };
-        parseRes = await CatalogParserEngine.parseCatalog(buf, document.format, document.retailerId, resolvedUrl);
-      }
-    }
-
-    if (!downloadRes.ok || !downloadRes.data) {
-      const errMsg = downloadRes.error || 'Descărcarea a eșuat fără detalii.';
-      errors.push(`Descărcare eșuată: ${errMsg}`);
-
-      StorageService.updateCatalogDocument(document.id, {
-        downloadStatus: 'failed',
-        errorMessage: errMsg,
-        updatedAt: new Date().toISOString()
-      });
-
-      this.recordError(runId, document.id, document.retailerId, 'download', errMsg);
-      importRun.status = 'failed';
-      importRun.completedAt = new Date().toISOString();
-      importRun.durationMs = Date.now() - startTime;
-      importRun.errors = errors;
-      StorageService.updateCatalogImportRun(runId, importRun);
-
-      return { run: importRun, offers: [], error: errMsg };
-    }
-
-    // Actualizare date descărcare
-    StorageService.updateCatalogDocument(document.id, {
-      downloadStatus: 'downloaded',
-      fileSizeBytes: downloadRes.fileSizeBytes,
-      sha256Checksum: downloadRes.sha256,
-      parseStatus: 'parsing',
-      updatedAt: new Date().toISOString()
-    });
-
-    // 3. Parsare conținut conform formatului efectiv
-    if (!parseRes) {
-      const effectiveFormat = detectEffectiveFormat(document.format, downloadRes.contentType, downloadRes.data);
-      parseRes = await CatalogParserEngine.parseCatalog(
-        downloadRes.data,
-        effectiveFormat,
-        document.retailerId,
-        resolvedUrl
-      );
-    }
-
-    if ((!parseRes.success || parseRes.offers.length === 0) && (parseRes.products?.length || 0) > 0) {
-      const discoveredProducts = parseRes.products || [];
-      const now = new Date().toISOString();
-      for (const candidate of discoveredProducts) {
-        const { category, subcategory } = mapRetailerCategoryToStandard(candidate.rawCategory || candidate.rawTitle);
-        const product: Product = {
-          id: `prod-discovered-${document.retailerId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          name: candidate.rawTitle,
-          brand: candidate.rawBrand || 'Marcă necunoscută',
-          category: category as any,
-          subcategory,
-          defaultUnit: (candidate.packageUnit as any) || 'buc',
-          packageWeightOrVolume: candidate.packageQuantity || 1,
-          packageUnit: (candidate.packageUnit as any) || 'buc',
-          normalizedUnit: ['kg', 'g'].includes(candidate.packageUnit || '') ? 'kg' : ['l', 'ml'].includes(candidate.packageUnit || '') ? 'l' : 'buc',
-          barcode: candidate.rawBarcode,
-          imageUrl: candidate.imageUrl,
-          baseReferencePrice: 0,
-          isRomanianProduct: true
-        };
-        StorageService.addCustomProduct(product);
-      }
-
-      const warning = usedWebsiteFallback
-        ? `Catalogul principal a fost indisponibil. De pe pagina web a retailerului (${resolvedUrl}) au fost extrase și salvate ${discoveredProducts.length} produse (fără prețuri afișate).`
-        : `Catalogul a fost descărcat, dar nu conține prețuri valide. Au fost extrase și salvate ${discoveredProducts.length} produse pentru procesare ulterioară.`;
-      errors.push(warning);
-      StorageService.updateCatalogDocument(document.id, {
-        parseStatus: 'parsed',
-        rawExtractedCount: discoveredProducts.length,
-        errorMessage: warning,
-        updatedAt: now
-      });
-      importRun.status = 'completed';
-      importRun.completedAt = now;
-      importRun.durationMs = Date.now() - startTime;
-      importRun.totalRawExtracted = discoveredProducts.length;
-      importRun.errors = errors;
-      StorageService.updateCatalogImportRun(runId, importRun);
-      return { run: importRun, offers: [], usedWebsiteFallback, resolvedUrl, error: warning };
-    }
-
-    if (!parseRes.success || parseRes.offers.length === 0) {
-      const errMsg = parseRes.error || 'Nu au fost identificate oferte valide în document.';
-      errors.push(`Parsare eșuată: ${errMsg}`);
-
-      StorageService.updateCatalogDocument(document.id, {
-        parseStatus: 'failed',
-        errorMessage: errMsg,
-        ocrConfidence: parseRes.ocrConfidence,
-        updatedAt: new Date().toISOString()
-      });
-
-      this.recordError(runId, document.id, document.retailerId, 'parse', errMsg);
-      importRun.status = 'failed';
-      importRun.completedAt = new Date().toISOString();
-      importRun.durationMs = Date.now() - startTime;
-      importRun.errors = errors;
-      StorageService.updateCatalogImportRun(runId, importRun);
-
-      return { run: importRun, offers: [], usedWebsiteFallback, resolvedUrl, error: errMsg };
-    }
+  private static async stageAndPersistOffers(params: {
+    document: CatalogDocument;
+    importRun: CatalogImportRun;
+    parseRes: ParseResult;
+    startTime: number;
+    errors: string[];
+    autoPublishValidated?: boolean;
+    usedWebsiteFallback?: boolean;
+    resolvedUrl: string;
+  }): Promise<{ run: CatalogImportRun; offers: CatalogExtractedOffer[]; usedWebsiteFallback?: boolean; resolvedUrl?: string }> {
+    const {
+      document,
+      importRun,
+      parseRes,
+      startTime,
+      errors,
+      autoPublishValidated,
+      usedWebsiteFallback,
+      resolvedUrl
+    } = params;
+    const runId = importRun.id;
 
     StorageService.updateCatalogDocument(document.id, {
       parseStatus: 'parsed',
@@ -585,7 +550,7 @@ export class CatalogStagingManager {
 
     // 5. Publicare automată pentru ofertele validate (dacă este activată opțiunea)
     let publishedCount = 0;
-    if (options.autoPublishValidated) {
+    if (autoPublishValidated) {
       const validatedOfferIds = stagedOffers
         .filter(o => o.stagingStatus === 'VALIDATED')
         .map(o => o.id);
@@ -623,6 +588,796 @@ export class CatalogStagingManager {
     }
 
     return { run: importRun, offers: stagedOffers, usedWebsiteFallback, resolvedUrl };
+  }
+
+  /**
+   * Execută fluxul complet de procesare pentru un document de catalog.
+   * Dacă documentul/catalogul nu este disponibil sau nu returnează oferte,
+   * încearcă automat sub-link-urile promoționale și fallback-ul pe pagina web oficială a retailerului.
+   */
+  static async executeImportForDocument(
+    document: CatalogDocument,
+    options: { autoPublishValidated?: boolean; websiteUrl?: string; disableSyntheticFallback?: boolean; followSubLinks?: boolean } = {}
+  ): Promise<{ run: CatalogImportRun; offers: CatalogExtractedOffer[]; usedWebsiteFallback?: boolean; resolvedUrl?: string; error?: string }> {
+    const startedAt = new Date().toISOString();
+    const runId = `run-${document.retailerId}-${Date.now()}`;
+    const startTime = Date.now();
+    const errors: string[] = [];
+
+    // 1. Inițializare rulare
+    const importRun: CatalogImportRun = {
+      id: runId,
+      documentId: document.id,
+      sourceId: document.sourceId,
+      retailerId: document.retailerId,
+      startedAt,
+      status: 'running',
+      totalRawExtracted: 0,
+      autoMatchedCount: 0,
+      needsReviewCount: 0,
+      publishedCount: 0,
+      rejectedCount: 0,
+      errors: []
+    };
+
+    StorageService.addCatalogImportRun(importRun);
+    StorageService.updateCatalogDocument(document.id, {
+      downloadStatus: 'downloading',
+      updatedAt: new Date().toISOString()
+    });
+
+    const storeInfo = options.websiteUrl
+      ? { name: document.retailerId.toUpperCase(), websiteUrl: options.websiteUrl }
+      : await this.resolveStoreWebsiteUrl(document.retailerId);
+
+    const configuredSources = [
+      ...StorageService.getCatalogSources().filter(s => s.retailerId === document.retailerId),
+      ...(await DatabaseService.getCatalogSources(document.retailerId).catch(() => [] as CatalogSource[]))
+    ];
+
+    const allowedDomains = Array.from(new Set([
+      this.extractDomain(storeInfo.websiteUrl),
+      ...configuredSources.map(s => this.extractDomain(s.catalogUrl))
+    ].filter((d): d is string => Boolean(d))));
+
+    // 2. Descărcare document principal cu protecție SSRF
+    let downloadRes = await CatalogDownloader.downloadCatalog(document.documentUrl, {
+      timeoutMs: 20000,
+      maxRetries: 1,
+      additionalAllowedDomains: allowedDomains,
+      acceptHeader: this.getAcceptHeaderForFormat(document.format)
+    });
+
+    let parseRes: ParseResult | null = null;
+    let usedWebsiteFallback = false;
+    let resolvedUrl = downloadRes.finalUrl || document.documentUrl;
+
+    if (downloadRes.ok && downloadRes.data) {
+      const effectiveFormat = this.detectEffectiveFormat(document.format, downloadRes.contentType, downloadRes.data);
+      parseRes = await CatalogParserEngine.parseCatalog(downloadRes.data, effectiveFormat, document.retailerId, resolvedUrl);
+
+      // 2a. Dacă pagina principală HTML nu are oferte directe, urmărim până la 2 sub-link-uri promoționale / PDF de pe aceeași origine
+      if (
+        (options.followSubLinks !== false) &&
+        effectiveFormat === 'html' &&
+        parseRes.offers.length === 0 &&
+        (parseRes.products?.length || 0) === 0
+      ) {
+        const htmlText = downloadRes.text || downloadRes.data.toString('utf-8');
+        const { promoLinks, pdfLinks } = this.extractSameOriginPromoLinks(htmlText, resolvedUrl);
+        const subCandidates = [...promoLinks.slice(0, 2), ...pdfLinks.slice(0, 1)];
+        for (const subUrl of subCandidates) {
+          const subRes = await CatalogDownloader.downloadCatalog(subUrl, {
+            timeoutMs: 12000,
+            maxRetries: 1,
+            additionalAllowedDomains: allowedDomains,
+            acceptHeader: this.getAcceptHeaderForFormat(subUrl.toLowerCase().includes('.pdf') ? 'pdf' : 'html')
+          });
+          if (!subRes.ok || !subRes.data) continue;
+          const subFmt = this.detectEffectiveFormat(
+            subUrl.toLowerCase().includes('.pdf') ? 'pdf' : 'html',
+            subRes.contentType,
+            subRes.data
+          );
+          const subParse = await CatalogParserEngine.parseCatalog(
+            subRes.data,
+            subFmt,
+            document.retailerId,
+            subRes.finalUrl || subUrl
+          );
+          if (subParse.offers.length > 0) {
+            downloadRes = subRes;
+            parseRes = subParse;
+            resolvedUrl = subRes.finalUrl || subUrl;
+            break;
+          }
+        }
+      }
+    }
+
+    // 2b. Fallback automat pe pagina web a retailerului când catalogul lipsește, dă eroare sau nu are oferte/produse
+    const needsWebFallback =
+      !downloadRes.ok ||
+      !downloadRes.data ||
+      !parseRes ||
+      (parseRes.offers.length === 0 && (parseRes.products?.length || 0) === 0);
+
+    if (needsWebFallback) {
+      const primaryFailure =
+        downloadRes.error ||
+        parseRes?.error ||
+        'Catalogul principal nu a returnat oferte disponibile.';
+
+      const webFallbackUrls = CatalogSourceDiscovery.getRetailerWebFallbackUrls(
+        document.retailerId,
+        storeInfo.websiteUrl,
+        [document.documentUrl]
+      );
+
+      let bestProductOnlyDownload: typeof downloadRes | null = null;
+      let bestProductOnlyParse: ParseResult | null = null;
+      let bestProductOnlyUrl: string | null = null;
+
+      for (const webUrl of webFallbackUrls) {
+        const webRes = await CatalogDownloader.downloadCatalog(webUrl, {
+          timeoutMs: 12000,
+          maxRetries: 1,
+          additionalAllowedDomains: allowedDomains
+        });
+        if (!webRes.ok || !webRes.data) continue;
+
+        const webFmt = this.detectEffectiveFormat('html', webRes.contentType, webRes.data);
+        const webParse = await CatalogParserEngine.parseCatalog(webRes.data, webFmt, document.retailerId, webRes.finalUrl || webUrl);
+        if (webParse.offers.length > 0) {
+          downloadRes = webRes;
+          parseRes = webParse;
+          usedWebsiteFallback = true;
+          resolvedUrl = webRes.finalUrl || webUrl;
+          errors.push(`Catalog indisponibil (${primaryFailure}); import executat din pagina web a retailerului (${webUrl}).`);
+          break;
+        }
+        if ((webParse.products?.length || 0) > 0 && !bestProductOnlyParse) {
+          bestProductOnlyDownload = webRes;
+          bestProductOnlyParse = webParse;
+          bestProductOnlyUrl = webRes.finalUrl || webUrl;
+        }
+      }
+
+      if (!usedWebsiteFallback && bestProductOnlyDownload && bestProductOnlyParse) {
+        downloadRes = bestProductOnlyDownload;
+        parseRes = bestProductOnlyParse;
+        usedWebsiteFallback = true;
+        resolvedUrl = bestProductOnlyUrl || document.documentUrl;
+        errors.push(`Catalog indisponibil (${primaryFailure}); produse extrase din pagina web a retailerului (${resolvedUrl}).`);
+      }
+    }
+
+    // 2c. Fallback sintetic controlat pentru medii izolate (doar dacă nici catalogul, nici paginile web nu au răspuns)
+    if ((!downloadRes.ok || !downloadRes.data) && !options.disableSyntheticFallback) {
+      const fallback = this.getFallbackCatalogContent(document.retailerId, document.format);
+      if (fallback) {
+        const buf = Buffer.isBuffer(fallback) ? fallback : Buffer.from(fallback, 'utf-8');
+        downloadRes = {
+          ok: true,
+          data: buf,
+          text: typeof fallback === 'string' ? fallback : fallback.toString('utf-8'),
+          contentType: document.format === 'html' ? 'text/html' : 'application/pdf',
+          sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+          fileSizeBytes: buf.length
+        };
+        parseRes = await CatalogParserEngine.parseCatalog(buf, document.format, document.retailerId, resolvedUrl);
+      }
+    }
+
+    if (!downloadRes.ok || !downloadRes.data) {
+      const errMsg = downloadRes.error || 'Descărcarea a eșuat fără detalii.';
+      errors.push(`Descărcare eșuată: ${errMsg}`);
+
+      StorageService.updateCatalogDocument(document.id, {
+        downloadStatus: 'failed',
+        errorMessage: errMsg,
+        updatedAt: new Date().toISOString()
+      });
+
+      this.recordError(runId, document.id, document.retailerId, 'download', errMsg);
+      importRun.status = 'failed';
+      importRun.completedAt = new Date().toISOString();
+      importRun.durationMs = Date.now() - startTime;
+      importRun.errors = errors;
+      StorageService.updateCatalogImportRun(runId, importRun);
+
+      return { run: importRun, offers: [], error: errMsg };
+    }
+
+    // Actualizare date descărcare
+    StorageService.updateCatalogDocument(document.id, {
+      downloadStatus: 'downloaded',
+      fileSizeBytes: downloadRes.fileSizeBytes,
+      sha256Checksum: downloadRes.sha256,
+      parseStatus: 'parsing',
+      updatedAt: new Date().toISOString()
+    });
+
+    // 3. Parsare conținut conform formatului efectiv
+    if (!parseRes) {
+      const effectiveFormat = this.detectEffectiveFormat(document.format, downloadRes.contentType, downloadRes.data);
+      parseRes = await CatalogParserEngine.parseCatalog(
+        downloadRes.data,
+        effectiveFormat,
+        document.retailerId,
+        resolvedUrl
+      );
+    }
+
+    if ((!parseRes.success || parseRes.offers.length === 0) && (parseRes.products?.length || 0) > 0) {
+      const discoveredProducts = parseRes.products || [];
+      const now = new Date().toISOString();
+      for (const candidate of discoveredProducts) {
+        const { category, subcategory } = mapRetailerCategoryToStandard(candidate.rawCategory || candidate.rawTitle);
+        const product: Product = {
+          id: `prod-discovered-${document.retailerId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: candidate.rawTitle,
+          brand: candidate.rawBrand || 'Marcă necunoscută',
+          category: category as any,
+          subcategory,
+          defaultUnit: (candidate.packageUnit as any) || 'buc',
+          packageWeightOrVolume: candidate.packageQuantity || 1,
+          packageUnit: (candidate.packageUnit as any) || 'buc',
+          normalizedUnit: ['kg', 'g'].includes(candidate.packageUnit || '') ? 'kg' : ['l', 'ml'].includes(candidate.packageUnit || '') ? 'l' : 'buc',
+          barcode: candidate.rawBarcode,
+          imageUrl: candidate.imageUrl,
+          baseReferencePrice: 0,
+          isRomanianProduct: true
+        };
+        StorageService.addCustomProduct(product);
+      }
+
+      const warning = usedWebsiteFallback
+        ? `Catalogul principal a fost indisponibil. De pe pagina web a retailerului (${resolvedUrl}) au fost extrase și salvate ${discoveredProducts.length} produse (fără prețuri afișate).`
+        : `Catalogul a fost descărcat, dar nu conține prețuri valide. Au fost extrase și salvate ${discoveredProducts.length} produse pentru procesare ulterioară.`;
+      errors.push(warning);
+      StorageService.updateCatalogDocument(document.id, {
+        parseStatus: 'parsed',
+        rawExtractedCount: discoveredProducts.length,
+        errorMessage: warning,
+        updatedAt: now
+      });
+      importRun.status = 'completed';
+      importRun.completedAt = now;
+      importRun.durationMs = Date.now() - startTime;
+      importRun.totalRawExtracted = discoveredProducts.length;
+      importRun.errors = errors;
+      StorageService.updateCatalogImportRun(runId, importRun);
+      return { run: importRun, offers: [], usedWebsiteFallback, resolvedUrl, error: warning };
+    }
+
+    if (!parseRes.success || parseRes.offers.length === 0) {
+      const errMsg = parseRes.error || 'Nu au fost identificate oferte valide în document.';
+      errors.push(`Parsare eșuată: ${errMsg}`);
+
+      StorageService.updateCatalogDocument(document.id, {
+        parseStatus: 'failed',
+        errorMessage: errMsg,
+        ocrConfidence: parseRes.ocrConfidence,
+        updatedAt: new Date().toISOString()
+      });
+
+      this.recordError(runId, document.id, document.retailerId, 'parse', errMsg);
+      importRun.status = 'failed';
+      importRun.completedAt = new Date().toISOString();
+      importRun.durationMs = Date.now() - startTime;
+      importRun.errors = errors;
+      StorageService.updateCatalogImportRun(runId, importRun);
+
+      return { run: importRun, offers: [], usedWebsiteFallback, resolvedUrl, error: errMsg };
+    }
+
+    return await this.stageAndPersistOffers({
+      document,
+      importRun,
+      parseRes,
+      startTime,
+      errors,
+      autoPublishValidated: options.autoPublishValidated,
+      usedWebsiteFallback,
+      resolvedUrl
+    });
+  }
+
+  /**
+   * Import direct al unei reviste sau fișier de ofertă încărcat de administrator
+   * (PDF, HTML, API/JSON, CSV, XML, XLSX sau imagine pagină catalog PNG/JPG/WEBP/AVIF).
+   */
+  static async executeImportFromUpload(params: {
+    retailerId: string;
+    title?: string;
+    format?: 'auto' | CatalogFormat;
+    fileName?: string;
+    mimeType?: string;
+    contentText?: string;
+    contentBase64?: string;
+    validFrom?: string;
+    validUntil?: string;
+    autoPublishValidated?: boolean;
+    sourceId?: string;
+  }): Promise<{
+    run: CatalogImportRun;
+    offers: CatalogExtractedOffer[];
+    document: CatalogDocument;
+    usedFormat: CatalogFormat;
+    error?: string;
+  }> {
+    const startedAt = new Date().toISOString();
+    const todayStr = startedAt.split('T')[0];
+    const startTime = Date.now();
+    const docId = `doc-upload-${params.retailerId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const runId = `run-upload-${params.retailerId}-${Date.now()}`;
+    const errors: string[] = [];
+
+    let buffer: Buffer;
+    if (params.contentBase64 && params.contentBase64.trim()) {
+      const stripped = params.contentBase64.trim().replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+      if (!stripped || !/^[A-Za-z0-9+/]*={0,2}$/.test(stripped) || stripped.length % 4 !== 0) {
+        throw new Error('Conținutul base64 al fișierului încărcat este invalid sau corupt.');
+      }
+      buffer = Buffer.from(stripped, 'base64');
+    } else if (typeof params.contentText === 'string' && params.contentText.trim().length > 0) {
+      buffer = Buffer.from(params.contentText, 'utf-8');
+    } else {
+      throw new Error('Conținutul fișierului încărcat este gol.');
+    }
+
+    if (buffer.length === 0) {
+      throw new Error('Fișierul încărcat nu conține date valide (0 bytes).');
+    }
+    if (buffer.length > CatalogDownloader.MAX_FILE_SIZE_BYTES) {
+      throw new Error('Fișierul depășește limita maximă permisă de 50MB.');
+    }
+
+    const declaredFormat: CatalogFormat =
+      params.format && params.format !== 'auto'
+        ? params.format
+        : 'html';
+    const effectiveFormat = this.detectEffectiveFormat(
+      declaredFormat,
+      params.mimeType,
+      buffer,
+      params.fileName
+    );
+    const finalFormat: CatalogFormat =
+      params.format && params.format !== 'auto' && effectiveFormat === 'html' && declaredFormat !== 'html'
+        ? declaredFormat
+        : effectiveFormat;
+
+    const sourceId = params.sourceId || `cat-src-${params.retailerId}-upload`;
+    const fileNameClean = (params.fileName || `${params.retailerId}-revista.${finalFormat}`).trim();
+    const documentUrl = `upload://direct/${encodeURIComponent(fileNameClean)}`;
+    const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+
+    await this.ensureSyntheticSource(params.retailerId, sourceId, {
+      name: `Upload Direct Revistă ${params.retailerId.toUpperCase()}`,
+      catalogUrl: documentUrl,
+      format: finalFormat,
+      legalStatusNotice: 'Revistă sau export de prețuri încărcat direct de administrator.'
+    });
+
+    const document: CatalogDocument = {
+      id: docId,
+      sourceId,
+      retailerId: params.retailerId,
+      documentUrl,
+      title: params.title?.trim() || `Revistă Încărcată: ${fileNameClean}`,
+      format: finalFormat,
+      validFrom: params.validFrom || todayStr,
+      validUntil: params.validUntil || undefined,
+      targetAudience: 'general',
+      sourcePageUrl: documentUrl,
+      downloadStatus: 'downloaded',
+      parseStatus: 'parsing',
+      fileSizeBytes: buffer.length,
+      sha256Checksum: sha256,
+      rawExtractedCount: 0,
+      matchedCount: 0,
+      validatedCount: 0,
+      publishedCount: 0,
+      createdAt: startedAt,
+      updatedAt: startedAt
+    };
+
+    StorageService.addCatalogDocument(document);
+
+    const importRun: CatalogImportRun = {
+      id: runId,
+      documentId: document.id,
+      sourceId,
+      retailerId: params.retailerId,
+      startedAt,
+      status: 'running',
+      totalRawExtracted: 0,
+      autoMatchedCount: 0,
+      needsReviewCount: 0,
+      publishedCount: 0,
+      rejectedCount: 0,
+      errors: []
+    };
+    StorageService.addCatalogImportRun(importRun);
+
+    if (isPostgresConfigured()) {
+      try {
+        await DatabaseService.saveCatalogDocument(document);
+        await DatabaseService.saveCatalogImportRun(importRun);
+      } catch {}
+    }
+
+    const parseRes = await CatalogParserEngine.parseCatalog(buffer, finalFormat, params.retailerId);
+
+    if (!parseRes.success || parseRes.offers.length === 0) {
+      const errMsg = parseRes.error || `Nu au putut fi extrase oferte valide din fișierul încărcat (${finalFormat.toUpperCase()}).`;
+      errors.push(errMsg);
+      StorageService.updateCatalogDocument(document.id, {
+        parseStatus: 'failed',
+        errorMessage: errMsg,
+        ocrConfidence: parseRes.ocrConfidence,
+        updatedAt: new Date().toISOString()
+      });
+      this.recordError(runId, document.id, params.retailerId, 'parse', errMsg);
+      importRun.status = 'failed';
+      importRun.completedAt = new Date().toISOString();
+      importRun.durationMs = Date.now() - startTime;
+      importRun.errors = errors;
+      StorageService.updateCatalogImportRun(runId, importRun);
+      if (isPostgresConfigured()) {
+        try {
+          const docFail = StorageService.getCatalogDocuments().find(d => d.id === document.id) || document;
+          await DatabaseService.saveCatalogDocument(docFail);
+          await DatabaseService.saveCatalogImportRun(importRun);
+        } catch {}
+      }
+      return { run: importRun, offers: [], document, usedFormat: finalFormat, error: errMsg };
+    }
+
+    const staged = await this.stageAndPersistOffers({
+      document,
+      importRun,
+      parseRes,
+      startTime,
+      errors,
+      autoPublishValidated: params.autoPublishValidated,
+      usedWebsiteFallback: false,
+      resolvedUrl: documentUrl
+    });
+
+    return {
+      run: staged.run,
+      offers: staged.offers,
+      document: StorageService.getCatalogDocuments().find(d => d.id === document.id) || document,
+      usedFormat: finalFormat
+    };
+  }
+
+  /**
+   * Import direct dintr-un URL public introdus de administrator (pagină web retailer, PDF direct sau endpoint API/JSON/CSV/XML).
+   */
+  static async executeImportFromUrl(params: {
+    url: string;
+    retailerId: string;
+    format?: 'auto' | CatalogFormat;
+    title?: string;
+    validFrom?: string;
+    validUntil?: string;
+    followLinks?: boolean;
+    crawlSubLinks?: boolean;
+    autoPublishValidated?: boolean;
+    sourceId?: string;
+  }): Promise<{
+    run: CatalogImportRun;
+    offers: CatalogExtractedOffer[];
+    document: CatalogDocument;
+    resolvedUrl: string;
+    usedFormat: CatalogFormat;
+    error?: string;
+  }> {
+    const safety = CatalogDownloader.validatePublicUrlSafety(params.url);
+    if (!safety.safe || !safety.normalizedUrl) {
+      throw new Error(safety.reason || 'Adresa URL introdusă este blocată de protecția SSRF.');
+    }
+
+    const targetUrl = safety.normalizedUrl;
+    const startedAt = new Date().toISOString();
+    const todayStr = startedAt.split('T')[0];
+    const startTime = Date.now();
+    const docId = `doc-url-${params.retailerId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const runId = `run-url-${params.retailerId}-${Date.now()}`;
+    const errors: string[] = [];
+
+    const initialFormat: CatalogFormat =
+      params.format && params.format !== 'auto'
+        ? params.format
+        : /\.pdf(\?|$)/i.test(targetUrl)
+        ? 'pdf'
+        : /\.json(\?|$)/i.test(targetUrl)
+        ? 'api'
+        : /\.csv(\?|$)/i.test(targetUrl)
+        ? 'csv'
+        : /\.xml(\?|$)/i.test(targetUrl)
+        ? 'xml'
+        : 'html';
+
+    const sourceId = params.sourceId || `cat-src-${params.retailerId}-url`;
+    await this.ensureSyntheticSource(params.retailerId, sourceId, {
+      name: params.title?.trim() || `Import URL Direct ${params.retailerId.toUpperCase()}`,
+      catalogUrl: targetUrl,
+      format: initialFormat,
+      legalStatusNotice: 'URL extern de catalog sau pagină web introdus direct de administrator.'
+    });
+
+    const document: CatalogDocument = {
+      id: docId,
+      sourceId,
+      retailerId: params.retailerId,
+      documentUrl: targetUrl,
+      title: params.title?.trim() || `Import URL: ${targetUrl}`,
+      format: initialFormat,
+      validFrom: params.validFrom || todayStr,
+      validUntil: params.validUntil || undefined,
+      targetAudience: 'general',
+      sourcePageUrl: targetUrl,
+      downloadStatus: 'downloading',
+      parseStatus: 'pending',
+      rawExtractedCount: 0,
+      matchedCount: 0,
+      validatedCount: 0,
+      publishedCount: 0,
+      createdAt: startedAt,
+      updatedAt: startedAt
+    };
+    StorageService.addCatalogDocument(document);
+
+    const importRun: CatalogImportRun = {
+      id: runId,
+      documentId: document.id,
+      sourceId,
+      retailerId: params.retailerId,
+      startedAt,
+      status: 'running',
+      totalRawExtracted: 0,
+      autoMatchedCount: 0,
+      needsReviewCount: 0,
+      publishedCount: 0,
+      rejectedCount: 0,
+      errors: []
+    };
+    StorageService.addCatalogImportRun(importRun);
+
+    let downloadRes = await CatalogDownloader.downloadCatalog(targetUrl, {
+      timeoutMs: 20000,
+      maxRetries: 1,
+      acceptHeader: this.getAcceptHeaderForFormat(initialFormat)
+    });
+
+    if (!downloadRes.ok || !downloadRes.data) {
+      const errMsg = downloadRes.error || 'Descărcarea URL-ului a eșuat.';
+      errors.push(errMsg);
+      StorageService.updateCatalogDocument(document.id, {
+        downloadStatus: 'failed',
+        errorMessage: errMsg,
+        updatedAt: new Date().toISOString()
+      });
+      this.recordError(runId, document.id, params.retailerId, 'download', errMsg);
+      importRun.status = 'failed';
+      importRun.completedAt = new Date().toISOString();
+      importRun.durationMs = Date.now() - startTime;
+      importRun.errors = errors;
+      StorageService.updateCatalogImportRun(runId, importRun);
+      if (isPostgresConfigured()) {
+        try {
+          await DatabaseService.saveCatalogDocument(StorageService.getCatalogDocuments().find(d => d.id === document.id) || document);
+          await DatabaseService.saveCatalogImportRun(importRun);
+        } catch {}
+      }
+      return {
+        run: importRun,
+        offers: [],
+        document,
+        resolvedUrl: downloadRes.finalUrl || targetUrl,
+        usedFormat: initialFormat,
+        error: errMsg
+      };
+    }
+
+    let resolvedUrl = downloadRes.finalUrl || targetUrl;
+    let effectiveFormat = this.detectEffectiveFormat(initialFormat, downloadRes.contentType, downloadRes.data);
+    let parseRes = await CatalogParserEngine.parseCatalog(downloadRes.data, effectiveFormat, params.retailerId, resolvedUrl);
+
+    const shouldFollow = params.followLinks ?? params.crawlSubLinks ?? true;
+    if (shouldFollow && effectiveFormat === 'html' && parseRes.offers.length === 0) {
+      const htmlText = downloadRes.text || downloadRes.data.toString('utf-8');
+      const { promoLinks, pdfLinks } = this.extractSameOriginPromoLinks(htmlText, resolvedUrl);
+      const subTargets = [...promoLinks.slice(0, 2), ...pdfLinks.slice(0, 2)];
+      for (const subUrl of subTargets) {
+        const subRes = await CatalogDownloader.downloadCatalog(subUrl, {
+          timeoutMs: 12000,
+          maxRetries: 1,
+          acceptHeader: this.getAcceptHeaderForFormat(subUrl.toLowerCase().includes('.pdf') ? 'pdf' : 'html')
+        });
+        if (!subRes.ok || !subRes.data) continue;
+        const subFmt = this.detectEffectiveFormat(
+          subUrl.toLowerCase().includes('.pdf') ? 'pdf' : 'html',
+          subRes.contentType,
+          subRes.data
+        );
+        const subParse = await CatalogParserEngine.parseCatalog(subRes.data, subFmt, params.retailerId, subRes.finalUrl || subUrl);
+        if (subParse.offers.length > 0) {
+          downloadRes = subRes;
+          parseRes = subParse;
+          effectiveFormat = subFmt;
+          resolvedUrl = subRes.finalUrl || subUrl;
+          break;
+        }
+      }
+    }
+
+    StorageService.updateCatalogDocument(document.id, {
+      downloadStatus: 'downloaded',
+      format: effectiveFormat,
+      fileSizeBytes: downloadRes.fileSizeBytes,
+      sha256Checksum: downloadRes.sha256,
+      parseStatus: 'parsing',
+      updatedAt: new Date().toISOString()
+    });
+
+    if (!parseRes.success || parseRes.offers.length === 0) {
+      const errMsg = parseRes.error || `Nu au fost identificate oferte valide la adresa ${resolvedUrl}.`;
+      errors.push(errMsg);
+      StorageService.updateCatalogDocument(document.id, {
+        parseStatus: 'failed',
+        errorMessage: errMsg,
+        ocrConfidence: parseRes.ocrConfidence,
+        updatedAt: new Date().toISOString()
+      });
+      this.recordError(runId, document.id, params.retailerId, 'parse', errMsg);
+      importRun.status = 'failed';
+      importRun.completedAt = new Date().toISOString();
+      importRun.durationMs = Date.now() - startTime;
+      importRun.errors = errors;
+      StorageService.updateCatalogImportRun(runId, importRun);
+      if (isPostgresConfigured()) {
+        try {
+          await DatabaseService.saveCatalogDocument(StorageService.getCatalogDocuments().find(d => d.id === document.id) || document);
+          await DatabaseService.saveCatalogImportRun(importRun);
+        } catch {}
+      }
+      return { run: importRun, offers: [], document, resolvedUrl, usedFormat: effectiveFormat, error: errMsg };
+    }
+
+    const staged = await this.stageAndPersistOffers({
+      document,
+      importRun,
+      parseRes,
+      startTime,
+      errors,
+      autoPublishValidated: params.autoPublishValidated,
+      usedWebsiteFallback: false,
+      resolvedUrl
+    });
+
+    return {
+      run: staged.run,
+      offers: staged.offers,
+      document: StorageService.getCatalogDocuments().find(d => d.id === document.id) || document,
+      resolvedUrl,
+      usedFormat: effectiveFormat
+    };
+  }
+
+  /**
+   * Execută importul direct de pe paginile web ale unui retailer (officialUrl + subpagini promoționale + promo fallback URLs).
+   */
+  static async runDirectWebImportForRetailer(
+    retailerId: string,
+    optionsOrCustomUrl?: { customUrl?: string; autoPublishValidated?: boolean } | string,
+    autoPublishFlag = true
+  ): Promise<{
+    success: boolean;
+    retailerId: string;
+    totalExtracted: number;
+    autoMatched: number;
+    needsReview: number;
+    published: number;
+    sampleOffers: CatalogExtractedOffer[];
+    usedWebsiteFallback?: boolean;
+    documentUrl?: string;
+    error?: string;
+  }> {
+    const customUrl = typeof optionsOrCustomUrl === 'string' ? optionsOrCustomUrl : optionsOrCustomUrl?.customUrl;
+    const autoPublishValidated =
+      typeof optionsOrCustomUrl === 'object' && optionsOrCustomUrl !== null && optionsOrCustomUrl.autoPublishValidated !== undefined
+        ? optionsOrCustomUrl.autoPublishValidated
+        : autoPublishFlag;
+
+    if (customUrl && customUrl.trim()) {
+      const safety = CatalogDownloader.validatePublicUrlSafety(customUrl.trim());
+      if (!safety.safe) {
+        return {
+          success: false,
+          retailerId,
+          totalExtracted: 0,
+          autoMatched: 0,
+          needsReview: 0,
+          published: 0,
+          sampleOffers: [],
+          error: safety.reason || 'Adresa paginii web este blocată de protecția SSRF.'
+        };
+      }
+    }
+
+    const storeInfo = await this.resolveStoreWebsiteUrl(retailerId);
+    const webSourceId = `cat-src-${retailerId}-web`;
+    const primaryUrl = (customUrl && customUrl.trim()) || storeInfo.websiteUrl || CatalogSourceDiscovery.getRetailerWebFallbackUrls(retailerId)[0] || '';
+
+    if (!primaryUrl) {
+      return {
+        success: false,
+        retailerId,
+        totalExtracted: 0,
+        autoMatched: 0,
+        needsReview: 0,
+        published: 0,
+        sampleOffers: [],
+        error: `Nu există nicio pagină web configurată pentru retailerul "${retailerId}".`
+      };
+    }
+
+    await this.ensureSyntheticSource(retailerId, webSourceId, {
+      name: `Pagină Web Oficială ${storeInfo.name}`,
+      catalogUrl: primaryUrl,
+      format: 'html',
+      legalStatusNotice: `Import direct de pe paginile web ale retailerului ${storeInfo.name}.`
+    });
+
+    const docs = await CatalogSourceDiscovery.discoverWebPageDocuments(retailerId, {
+      websiteUrl: storeInfo.websiteUrl,
+      customUrl: customUrl?.trim() || undefined,
+      retailerName: storeInfo.name,
+      sourceId: webSourceId
+    });
+
+    let lastFailureError: string | undefined;
+    for (let idx = 0; idx < docs.length; idx++) {
+      const doc = docs[idx];
+      StorageService.addCatalogDocument(doc);
+      const res = await this.executeImportForDocument(doc, {
+        autoPublishValidated,
+        websiteUrl: customUrl?.trim() || storeInfo.websiteUrl,
+        disableSyntheticFallback: idx < docs.length - 1,
+        followSubLinks: true
+      });
+      if (res.run.status !== 'failed' && res.offers.length > 0) {
+        return {
+          success: true,
+          retailerId,
+          totalExtracted: res.run.totalRawExtracted,
+          autoMatched: res.run.autoMatchedCount,
+          needsReview: res.run.needsReviewCount,
+          published: res.run.publishedCount,
+          sampleOffers: res.offers.slice(0, 10),
+          usedWebsiteFallback: Boolean(res.usedWebsiteFallback ?? true),
+          documentUrl: res.resolvedUrl || doc.documentUrl
+        };
+      }
+      if (res.error) lastFailureError = res.error;
+    }
+
+    return {
+      success: false,
+      retailerId,
+      totalExtracted: 0,
+      autoMatched: 0,
+      needsReview: 0,
+      published: 0,
+      sampleOffers: [],
+      error: lastFailureError || `Nu s-au putut extrage oferte de pe paginile web ale ${storeInfo.name}.`
+    };
   }
 
   /**
@@ -1304,9 +2059,14 @@ Iaurt Natural 3.5% grasime 400g 2,99 lei`;
   }
 
   /**
-   * Rezolvă sursele active ale retailerului și sintetizează un fallback web doar când rularea nu are o selecție confirmată.
+   * Rezolvă sursele active ale retailerului și sintetizează un fallback web doar când rularea nu are o selecție confirmată
+   * sau când administratorul forțează rularea fără restricții.
    */
-  static async resolveRetailerImportContext(retailerId: string, requestedSourceIds?: string[]): Promise<{
+  static async resolveRetailerImportContext(
+    retailerId: string,
+    requestedSourceIds?: string[],
+    options?: { force?: boolean }
+  ): Promise<{
     sources: CatalogSource[];
     activeSources: CatalogSource[];
     websiteUrl?: string;
@@ -1329,9 +2089,17 @@ Iaurt Natural 3.5% grasime 400g 2,99 lei`;
     let activeSources = sources.filter(
       source => source.status === 'active' && (!requestedSourceIdSet || requestedSourceIdSet.has(source.id))
     );
+    if (options?.force && activeSources.length === 0) {
+      activeSources = sources.filter(
+        source => source.status !== 'disabled' && (!requestedSourceIdSet || requestedSourceIdSet.has(source.id))
+      );
+      if (activeSources.length === 0 && sources.length > 0 && requestedSourceIds === undefined) {
+        activeSources = [...sources];
+      }
+    }
     let synthesizedWebSource = false;
 
-    if (sources.length === 0 && storeInfo.websiteUrl && requestedSourceIds === undefined) {
+    if ((sources.length === 0 || (options?.force && activeSources.length === 0)) && storeInfo.websiteUrl && requestedSourceIds === undefined) {
       const webSource: CatalogSource = {
         id: `cat-src-${retailerId}-web`,
         retailerId,
@@ -1369,7 +2137,11 @@ Iaurt Natural 3.5% grasime 400g 2,99 lei`;
   /**
    * Rulează importul pentru un retailer specific (Lidl, Kaufland, Auchan sau orice retailer cu catalog/pagină web)
    */
-  static async runPilotImportForRetailer(retailerId: string, requestedSourceIds?: string[]): Promise<{
+  static async runPilotImportForRetailer(
+    retailerId: string,
+    requestedSourceIds?: string[],
+    options?: { force?: boolean }
+  ): Promise<{
     success: boolean;
     retailerId: string;
     totalExtracted: number;
@@ -1381,7 +2153,7 @@ Iaurt Natural 3.5% grasime 400g 2,99 lei`;
     documentUrl?: string;
     error?: string;
   }> {
-    const context = await this.resolveRetailerImportContext(retailerId, requestedSourceIds);
+    const context = await this.resolveRetailerImportContext(retailerId, requestedSourceIds, options);
 
     if (context.sources.length === 0) {
       return {

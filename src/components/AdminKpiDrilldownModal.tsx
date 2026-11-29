@@ -224,7 +224,7 @@ export const AdminKpiDrilldownModal: React.FC<AdminKpiDrilldownModalProps> = ({
 
   const filteredSources = useMemo(() => {
     return sources.filter(s => {
-      const isBlocked = s.status === 'disabled' || s.status === 'error' || s.retailerId === 'profi' || s.retailerId === 'metro';
+      const isBlocked = s.status === 'disabled' || s.status === 'error';
       if (type === 'sources_active' && (s.status !== 'active' || isBlocked)) return false;
       if (type === 'sources_blocked' && !isBlocked) return false;
       if (retailerFilter !== 'toate' && s.retailerId !== retailerFilter) return false;
@@ -456,13 +456,8 @@ export const AdminKpiDrilldownModal: React.FC<AdminKpiDrilldownModalProps> = ({
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                       {filteredSources.map(source => {
-                        const isBlocked = source.status === 'disabled' || source.status === 'error' || source.retailerId === 'profi' || source.retailerId === 'metro';
-                        const blockReason =
-                          source.retailerId === 'profi'
-                            ? 'WAF Cloudflare / Protecție bot activă pe catalogul Profi'
-                            : source.retailerId === 'metro'
-                            ? 'Akamai Bot Guard pe serverele de cataloage Metro'
-                            : source.legalStatusNotice || source.notes || 'Accesibil normal';
+                        const isBlocked = source.status === 'disabled' || source.status === 'error';
+                        const blockReason = source.legalStatusNotice || source.notes || 'Accesibil normal';
                         const lastParsedAt = source.lastCheckedAt || source.lastDiscoveredAt;
 
                         return (

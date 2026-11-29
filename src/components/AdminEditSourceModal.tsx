@@ -248,8 +248,11 @@ export const AdminEditSourceModal: React.FC<AdminEditSourceModalProps> = ({
                 <option value="html">HTML (Pagină web magazin)</option>
                 <option value="pdf">PDF (Catalog broșură digitală)</option>
                 <option value="api">API / JSON (Feed autorizat)</option>
+                <option value="json">JSON (Feed produse)</option>
                 <option value="csv">CSV (Tabel de prețuri)</option>
                 <option value="xml">XML (Feed agregat)</option>
+                <option value="xlsx">XLSX (Export tabelar)</option>
+                <option value="image">Imagine revistă (OCR)</option>
               </select>
             </div>
 

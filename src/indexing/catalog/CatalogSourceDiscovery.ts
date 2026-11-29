@@ -182,10 +182,65 @@ export class CatalogSourceDiscovery {
       } catch {}
     }
 
+    // 0. Surse structurate (API / JSON / CSV / XML) — respectate direct pentru ORICE retailer
+    if (source.catalogUrl && ['api', 'json', 'csv', 'xml'].includes(source.format)) {
+      this.appendUniqueDoc(discovered, {
+        id: `doc-${source.id}-${source.format}-${todayStr}`,
+        sourceId: source.id,
+        retailerId: source.retailerId,
+        documentUrl: source.catalogUrl,
+        title: `${source.name} (${source.format.toUpperCase()} ${todayStr})`,
+        format: source.format,
+        validFrom: todayStr,
+        targetAudience: 'general',
+        sourcePageUrl: source.catalogUrl,
+        downloadStatus: 'pending',
+        parseStatus: 'pending',
+        rawExtractedCount: 0,
+        matchedCount: 0,
+        validatedCount: 0,
+        publishedCount: 0,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      });
+      this.appendWebFallbackDocuments(discovered, source, websiteUrl, todayStr, nowIso);
+      return discovered;
+    }
+
+    // Helper: păstrează URL-ul configurat explicit de administrator dacă este PDF direct sau URL personalizat
+    const appendExplicitCustomSourceDoc = (defaultUrls: string[]) => {
+      if (!source.catalogUrl) return;
+      const normalizedCustom = source.catalogUrl.trim().replace(/\/+$/, '');
+      const isDefaultHub = defaultUrls.some(u => u.trim().replace(/\/+$/, '') === normalizedCustom);
+      if (!isDefaultHub || /\.pdf(\?|$)/i.test(normalizedCustom)) {
+        const inferredFmt: CatalogFormat = /\.pdf(\?|$)/i.test(normalizedCustom) ? 'pdf' : (source.format || 'html');
+        this.appendUniqueDoc(discovered, {
+          id: `doc-${source.id}-custom-${todayStr}`,
+          sourceId: source.id,
+          retailerId: source.retailerId,
+          documentUrl: source.catalogUrl,
+          title: `${source.name} (${todayStr})`,
+          format: inferredFmt,
+          validFrom: todayStr,
+          targetAudience: 'general',
+          sourcePageUrl: source.catalogUrl,
+          downloadStatus: 'pending',
+          parseStatus: 'pending',
+          rawExtractedCount: 0,
+          matchedCount: 0,
+          validatedCount: 0,
+          publishedCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        });
+      }
+    };
+
     // -------------------------------------------------------------------------
     // 1. LIDL ROMÂNIA
     // -------------------------------------------------------------------------
     if (source.retailerId === 'lidl') {
+      appendExplicitCustomSourceDoc(['https://www.lidl.ro/c/cataloage-online/s10019911']);
       try {
         const downloadRes = await CatalogDownloader.downloadCatalog(source.catalogUrl, {
           timeoutMs: 12000,
@@ -204,13 +259,15 @@ export class CatalogSourceDiscovery {
 
           for (let i = 0; i < Math.min(2, flyerLinks.length); i++) {
             const flyer = flyerLinks[i];
-            const flyerApiUrl = `https://endpoints.leaflets.schwarz/v4/flyer?flyer_identifier=${flyer.slug}`;
+            const flyerApiUrl = `https://endpoints.leaflets.schwarz/v4/flyer?flyer_identifier=${encodeURIComponent(flyer.slug)}`;
             try {
-              const apiRes = await fetch(flyerApiUrl, {
-                headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+              const apiDl = await CatalogDownloader.downloadCatalog(flyerApiUrl, {
+                timeoutMs: 10000,
+                maxRetries: 1,
+                acceptHeader: 'application/json, */*;q=0.8'
               });
-              if (apiRes.ok) {
-                const flyerData = await apiRes.json();
+              if (apiDl.ok && apiDl.text) {
+                const flyerData = JSON.parse(apiDl.text);
                 const f = flyerData.flyer;
                 const pdfUrl = f?.pdfUrl || f?.hiResPdfUrl;
                 const validFrom = f?.startDate || todayStr;
@@ -275,6 +332,7 @@ export class CatalogSourceDiscovery {
     // 2. KAUFLAND ROMÂNIA
     // -------------------------------------------------------------------------
     if (source.retailerId === 'kaufland') {
+      appendExplicitCustomSourceDoc(['https://www.kaufland.ro/cataloage-cu-reduceri.html']);
       try {
         const downloadRes = await CatalogDownloader.downloadCatalog(source.catalogUrl, {
           timeoutMs: 12000,
@@ -327,6 +385,7 @@ export class CatalogSourceDiscovery {
     // 3. CARREFOUR ROMÂNIA
     // -------------------------------------------------------------------------
     if (source.retailerId === 'carrefour') {
+      appendExplicitCustomSourceDoc(['https://carrefour.ro/corporate/cataloage?tip=market']);
       try {
         const downloadRes = await CatalogDownloader.downloadCatalog(source.catalogUrl, {
           timeoutMs: 12000,
@@ -402,6 +461,7 @@ export class CatalogSourceDiscovery {
     // 4. PENNY ROMÂNIA
     // -------------------------------------------------------------------------
     if (source.retailerId === 'penny') {
+      appendExplicitCustomSourceDoc(['https://www.penny.ro/vezi-pliantele-saptamanii']);
       try {
         const downloadRes = await CatalogDownloader.downloadCatalog(source.catalogUrl, {
           timeoutMs: 12000,
@@ -463,6 +523,7 @@ export class CatalogSourceDiscovery {
     // 5. MEGA IMAGE
     // -------------------------------------------------------------------------
     if (source.retailerId === 'mega-image') {
+      appendExplicitCustomSourceDoc(['https://www.mega-image.ro/promotii-online/reviste-promo-online/revista-promo']);
       try {
         const downloadRes = await CatalogDownloader.downloadCatalog(source.catalogUrl, {
           timeoutMs: 12000,
@@ -580,6 +641,12 @@ export class CatalogSourceDiscovery {
             createdAt: nowIso,
             updatedAt: nowIso
           });
+        } else {
+          appendExplicitCustomSourceDoc([
+            'https://www.auchan.ro/cataloagele-auchan',
+            'https://www.auchan.ro/promotii',
+            'https://www.auchan.ro/'
+          ]);
         }
 
         this.appendWebFallbackDocuments(discovered, source, websiteUrl, todayStr, nowIso);
@@ -590,7 +657,7 @@ export class CatalogSourceDiscovery {
     }
 
     // -------------------------------------------------------------------------
-    // 7. PROFI, METRO ȘI ORICE ALT RETAILER (Descoperire PDF/oferte din HTML + fallback web)
+    // 7. PROFI, METRO ȘI ORICE ALT RETAILER (Descoperire PDF/oferte din HTML + respectare format configurat + fallback web)
     // -------------------------------------------------------------------------
     if (source.catalogUrl) {
       const urlLower = source.catalogUrl.toLowerCase();
@@ -617,7 +684,7 @@ export class CatalogSourceDiscovery {
           updatedAt: nowIso
         });
       } else {
-        // Pagină web / hub HTML: încercăm să descoperim eventuale PDF-uri sau subpagini de promoții din pagină
+        // Pagină web / hub HTML: încercăm să descoperim PDF-uri și subpagini de promoții din pagină
         try {
           const hubRes = await CatalogDownloader.downloadCatalog(source.catalogUrl, {
             timeoutMs: 10000,
@@ -629,21 +696,33 @@ export class CatalogSourceDiscovery {
             const pdfLinks = new Set<string>();
             const promoLinks = new Set<string>();
 
-            $('a[href]').each((_, el) => {
-              const rawHref = ($(el).attr('href') || '').trim();
+            $('a[href], iframe[src], embed[src], [data-pdf], [data-url]').each((_, el) => {
+              const rawHref = (
+                $(el).attr('href') ||
+                $(el).attr('src') ||
+                $(el).attr('data-pdf') ||
+                $(el).attr('data-url') ||
+                ''
+              ).trim();
               if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('javascript:')) return;
               try {
                 const resolved = new URL(rawHref, source.catalogUrl).toString();
                 if (/\.pdf(\?|$)/i.test(resolved)) {
                   pdfLinks.add(resolved);
-                } else if (/\/(oferte|promotii|reduceri|cataloage|revista)/i.test(resolved)) {
+                } else if (/\/(oferte|promotii|reduceri|cataloage|revista|brosura|flyer|plian)/i.test(resolved)) {
                   promoLinks.add(resolved);
                 }
               } catch {}
             });
 
+            // Caută și URL-uri PDF din scripturi inline
+            const inlinePdfMatches = hubRes.text.match(/https?:\/\/[^\s"'<>\\]+\.pdf(?:\?[^\s"'<>\\]*)?/gi) || [];
+            for (const mUrl of inlinePdfMatches) {
+              pdfLinks.add(mUrl);
+            }
+
             let pdfIdx = 0;
-            for (const pdfUrl of Array.from(pdfLinks).slice(0, 2)) {
+            for (const pdfUrl of Array.from(pdfLinks).slice(0, 4)) {
               pdfIdx++;
               this.appendUniqueDoc(discovered, {
                 id: `doc-${source.retailerId}-pdf-${pdfIdx}-${todayStr}`,
@@ -667,7 +746,7 @@ export class CatalogSourceDiscovery {
             }
 
             let promoIdx = 0;
-            for (const promoUrl of Array.from(promoLinks).slice(0, 2)) {
+            for (const promoUrl of Array.from(promoLinks).slice(0, 4)) {
               promoIdx++;
               this.appendUniqueDoc(discovered, {
                 id: `doc-${source.retailerId}-promo-${promoIdx}-${todayStr}`,
@@ -694,15 +773,14 @@ export class CatalogSourceDiscovery {
           // Continuăm către fallback-ul paginii web
         }
 
-        // Adăugăm întotdeauna sursa configurată ca HTML (dacă formatul era marcat pdf pe o pagină web) sau formatul ei original
-        const inferredFormat: CatalogFormat = source.format === 'pdf' ? 'html' : source.format;
+        // Păstrăm formatul exact configurat pe sursă (inclusiv pdf/html/api); detectEffectiveFormat ajustează automat la descărcare dacă răspunsul e alt MIME
         this.appendUniqueDoc(discovered, {
           id: `doc-${source.id}-${todayStr}`,
           sourceId: source.id,
           retailerId: source.retailerId,
           documentUrl: source.catalogUrl,
           title: `${source.name} (${todayStr})`,
-          format: inferredFormat,
+          format: source.format,
           validFrom: todayStr,
           targetAudience: 'general',
           sourcePageUrl: source.catalogUrl,
@@ -721,5 +799,106 @@ export class CatalogSourceDiscovery {
     // Fallback final pe pagina web oficială a retailerului dacă nu există sau e indisponibil catalogul
     this.appendWebFallbackDocuments(discovered, source, websiteUrl, todayStr, nowIso);
     return discovered;
+  }
+
+  /**
+   * Construiește lista directă de documente web HTML pentru importul direct de pe paginile web ale unui retailer.
+   */
+  static async discoverWebPageDocuments(
+    retailerId: string,
+    options?: { websiteUrl?: string; customUrl?: string; retailerName?: string; sourceId?: string }
+  ): Promise<CatalogDocument[]> {
+    const nowIso = new Date().toISOString();
+    const todayStr = nowIso.split('T')[0];
+    const storeRecord = STORES.find(s => s.id === retailerId);
+    const retailerName = options?.retailerName || storeRecord?.name || retailerId.toUpperCase();
+    const sourceId = options?.sourceId || `cat-src-${retailerId}-web`;
+
+    const candidates: string[] = [];
+    if (options?.customUrl && options.customUrl.trim().startsWith('http')) {
+      candidates.push(options.customUrl.trim());
+    }
+    const fallbackUrls = this.getRetailerWebFallbackUrls(retailerId, options?.websiteUrl);
+    for (const u of fallbackUrls) {
+      if (!candidates.includes(u)) candidates.push(u);
+    }
+
+    const docs: CatalogDocument[] = [];
+    candidates.forEach((url, idx) => {
+      this.appendUniqueDoc(docs, {
+        id: `doc-${retailerId}-webpage-${idx + 1}-${todayStr}`,
+        sourceId,
+        retailerId,
+        documentUrl: url,
+        title: `Import Direct Pagină Web ${retailerName} #${idx + 1} (${todayStr})`,
+        format: 'html',
+        validFrom: todayStr,
+        targetAudience: 'general',
+        sourcePageUrl: url,
+        downloadStatus: 'pending',
+        parseStatus: 'pending',
+        rawExtractedCount: 0,
+        matchedCount: 0,
+        validatedCount: 0,
+        publishedCount: 0,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      });
+    });
+
+    // Descoperă sub-link-uri promoționale de pe prima pagină candidată
+    if (candidates[0]) {
+      try {
+        const res = await CatalogDownloader.downloadCatalog(candidates[0], {
+          timeoutMs: 10000,
+          maxRetries: 1
+        });
+        if (res.ok && res.text && !(res.contentType || '').toLowerCase().includes('application/pdf')) {
+          const $ = cheerio.load(res.text);
+          const originHost = new URL(candidates[0]).hostname.replace(/^www\./, '').toLowerCase();
+          const subLinks: string[] = [];
+          $('a[href]').each((_, el) => {
+            const href = ($(el).attr('href') || '').trim();
+            if (!href || href.startsWith('#') || href.startsWith('javascript:')) return;
+            try {
+              const resolved = new URL(href, candidates[0]).toString();
+              const resolvedHost = new URL(resolved).hostname.replace(/^www\./, '').toLowerCase();
+              if (
+                (resolvedHost === originHost || resolvedHost.endsWith(`.${originHost}`)) &&
+                /\/(oferte|promotii|reduceri|cataloage|super-pret|mega-promotia|revista)/i.test(resolved) &&
+                !subLinks.includes(resolved)
+              ) {
+                subLinks.push(resolved);
+              }
+            } catch {}
+          });
+          subLinks.slice(0, 3).forEach((subUrl, sIdx) => {
+            this.appendUniqueDoc(docs, {
+              id: `doc-${retailerId}-websub-${sIdx + 1}-${todayStr}`,
+              sourceId,
+              retailerId,
+              documentUrl: subUrl,
+              title: `Subpagină Promoții ${retailerName} #${sIdx + 1} (${todayStr})`,
+              format: 'html',
+              validFrom: todayStr,
+              targetAudience: 'general',
+              sourcePageUrl: candidates[0],
+              downloadStatus: 'pending',
+              parseStatus: 'pending',
+              rawExtractedCount: 0,
+              matchedCount: 0,
+              validatedCount: 0,
+              publishedCount: 0,
+              createdAt: nowIso,
+              updatedAt: nowIso
+            });
+          });
+        }
+      } catch {
+        // Ignorăm erorile la descoperirea sub-linkurilor și păstrăm candidatele principale
+      }
+    }
+
+    return docs;
   }
 }

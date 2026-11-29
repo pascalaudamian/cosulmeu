@@ -2,6 +2,7 @@
 // Motor unificat de parsare a cataloagelor (HTML, PDF, CSV, XML)
 
 import * as cheerio from 'cheerio';
+import { GoogleGenAI, Type } from '@google/genai';
 import { CatalogFormat } from './catalogTypes.js';
 import { validatePublicHttpUrl } from '../../utils/urlSecurity.js';
 import { PriceExtractor, PriceProofType } from './PriceExtractor.js';
@@ -68,6 +69,39 @@ export class CatalogParserEngine {
   /**
    * Parsează automat conținutul în funcție de format
    */
+  private static isPdfBuffer(buffer: Buffer): boolean {
+    if (!buffer || buffer.length < 5) return false;
+    return buffer.subarray(0, 16).toString('latin1').trimStart().startsWith('%PDF-');
+  }
+
+  private static detectImageMimeFromBuffer(buffer: Buffer): string | null {
+    if (!buffer || buffer.length < 12) return null;
+    if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+    if (
+      buffer[0] === 0x89 &&
+      buffer[1] === 0x50 &&
+      buffer[2] === 0x4e &&
+      buffer[3] === 0x47 &&
+      buffer[4] === 0x0d &&
+      buffer[5] === 0x0a &&
+      buffer[6] === 0x1a &&
+      buffer[7] === 0x0a
+    ) {
+      return 'image/png';
+    }
+    if (buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP') {
+      return 'image/webp';
+    }
+    if (buffer.subarray(4, 8).toString('ascii') === 'ftyp') {
+      const brand = buffer.subarray(8, 12).toString('ascii');
+      if (brand === 'avif' || brand === 'avis' || brand === 'mif1' || brand === 'heic') return 'image/avif';
+    }
+    return null;
+  }
+
+  /**
+   * Parsează automat conținutul în funcție de format (HTML, PDF, API/JSON, CSV, XML, Imagine/OCR)
+   */
   static async parseCatalog(
     content: Buffer | string,
     format: CatalogFormat,
@@ -75,15 +109,56 @@ export class CatalogParserEngine {
     baseUrl?: string
   ): Promise<ParseResult> {
     try {
+      const buffer = typeof content === 'string' ? Buffer.from(content, 'utf-8') : content;
+
+      // Detectare automată PDF sau imagine după magic bytes, indiferent de formatul declarat
+      if (this.isPdfBuffer(buffer) && format !== 'pdf') {
+        return await CatalogParserEngine.parsePdfCatalog(buffer, retailerId, baseUrl);
+      }
+
+      const detectedImageMime = this.detectImageMimeFromBuffer(buffer);
+      if (detectedImageMime || format === 'image') {
+        const mime = detectedImageMime || 'image/jpeg';
+        return await CatalogParserEngine.extractOffersWithGeminiMultimodal(buffer, mime, retailerId, baseUrl);
+      }
+
       if (format === 'pdf') {
-        const buffer = typeof content === 'string' ? Buffer.from(content) : content;
         const head = buffer.subarray(0, 512).toString('utf-8').trim().toLowerCase();
-        if (!head.startsWith('%pdf') && (head.startsWith('<!doctype') || head.startsWith('<html') || head.includes('<body') || head.includes('<head'))) {
-          return CatalogParserEngine.parseCatalog(buffer.toString('utf-8'), 'html', retailerId, baseUrl);
+        if (!this.isPdfBuffer(buffer)) {
+          if (head.startsWith('<!doctype') || head.startsWith('<html') || head.includes('<body') || head.includes('<head')) {
+            return CatalogParserEngine.parseCatalog(buffer.toString('utf-8'), 'html', retailerId, baseUrl);
+          }
+          if (head.startsWith('{') || head.startsWith('[')) {
+            return CatalogParserEngine.parseApiJsonCatalog(buffer.toString('utf-8'), retailerId, baseUrl);
+          }
         }
-        return await CatalogParserEngine.parsePdfCatalog(buffer);
+        return await CatalogParserEngine.parsePdfCatalog(buffer, retailerId, baseUrl);
+      } else if (format === 'api' || format === 'json') {
+        const rawText = typeof content === 'string' ? content : content.toString('utf-8');
+        const trimmed = rawText.trim();
+        if (trimmed.startsWith('<') && !trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+          if (trimmed.toLowerCase().startsWith('<?xml') && !trimmed.toLowerCase().includes('<html')) {
+            return CatalogParserEngine.parseXmlCatalog(rawText, baseUrl);
+          }
+          return CatalogParserEngine.parseHtmlCatalog(rawText, retailerId, baseUrl);
+        }
+        const apiRes = CatalogParserEngine.parseApiJsonCatalog(rawText, retailerId, baseUrl);
+        return { ...apiRes, format };
       } else if (format === 'html') {
         const htmlText = typeof content === 'string' ? content : content.toString('utf-8');
+        const trimmed = htmlText.trim();
+        if ((trimmed.startsWith('{') || trimmed.startsWith('[')) && !trimmed.includes('<html') && !trimmed.includes('<!DOCTYPE')) {
+          if (retailerId === 'mega-image') {
+            const megaRes = CatalogParserEngine.parseMegaImageCatalog(htmlText, baseUrl);
+            if (megaRes.offers.length > 0) return megaRes;
+          }
+          if (retailerId === 'auchan') {
+            const auchanRes = CatalogParserEngine.parseAuchanOnlineStore(htmlText, baseUrl);
+            if (auchanRes.offers.length > 0) return auchanRes;
+          }
+          const jsonRes = CatalogParserEngine.parseApiJsonCatalog(htmlText, retailerId, baseUrl);
+          if (jsonRes.offers.length > 0) return jsonRes;
+        }
         if (retailerId === 'carrefour') {
           const res = CatalogParserEngine.parseCarrefourCatalog(htmlText, baseUrl);
           return res.offers.length > 0 ? res : CatalogParserEngine.parseHtmlCatalog(htmlText, retailerId, baseUrl);
@@ -98,9 +173,10 @@ export class CatalogParserEngine {
           return res.offers.length > 0 ? res : CatalogParserEngine.parseHtmlCatalog(htmlText, retailerId, baseUrl);
         }
         return CatalogParserEngine.parseHtmlCatalog(htmlText, retailerId, baseUrl);
-      } else if (format === 'csv') {
+      } else if (format === 'csv' || format === 'xlsx') {
         const csvText = typeof content === 'string' ? content : content.toString('utf-8');
-        return CatalogParserEngine.parseCsvCatalog(csvText, baseUrl);
+        const res = CatalogParserEngine.parseCsvCatalog(csvText, baseUrl);
+        return { ...res, format };
       } else if (format === 'xml') {
         const xmlText = typeof content === 'string' ? content : content.toString('utf-8');
         return CatalogParserEngine.parseXmlCatalog(xmlText, baseUrl);
@@ -601,101 +677,185 @@ export class CatalogParserEngine {
       });
     }
 
-    // 3. Parsare generică HTML carduri (pentru pagini web ale retailerilor sau cataloage online)
-    if (offers.length === 0) {
-      const seenTitles = new Set<string>();
-      $('.product-card, .product-item, .product-tile, .product-box, [data-product-id], [data-testid*="product"], [class*="product"], [class*="offer"], [class*="card"], article').each((_, el) => {
-        const card = $(el);
-        const title = card.find('h2, h3, h4, .product-name, .title, .name, [data-qa="product-title"], [class*="title"], [class*="name"]').first().text().trim();
-        if (title.length < 3 || PriceExtractor.isNoiseOrNonProductTitle(title)) return;
-
-        const titleKey = title.toLowerCase();
-        if (seenTitles.has(titleKey)) return;
-
-        const currentPriceEl = card.find(
-          '.current-price, .promo-price, [data-qa="price-current"], [class*="price"]:not([class*="old"]):not([class*="original"]):not([class*="strike"]):not([class*="unit"]):not([class*="base"]):not([class*="per-kg"]):not([class*="per-l"]):not([class*="weight"]):not([class*="qty"]), .pret, .valoare'
-        ).first();
-        const oldPriceEl = card.find('.old-price, .original-price, .cut-price, .pret-vechi, [data-qa="price-original"], [class*="old-price"], [class*="original-price"], del, s').first();
-        const loyaltyPriceEl = card.find('.loyalty-price, .card-price, .pret-card, [data-qa="price-loyalty"]').first();
-
-        const currentText = currentPriceEl.text().trim();
-        const oldText = oldPriceEl.text().trim();
-        const loyaltyText = loyaltyPriceEl.text().trim();
-
-        const currentRes = PriceExtractor.extractPriceWithContext(currentText, {
-          isPriceElement: currentPriceEl.length > 0,
-          requireCommercialContext: false
-        });
-        const oldRes = PriceExtractor.extractPriceWithContext(oldText, {
-          isPriceElement: oldPriceEl.length > 0,
-          requireCommercialContext: false
-        });
-        const loyaltyRes = PriceExtractor.extractPriceWithContext(loyaltyText, {
-          isPriceElement: loyaltyPriceEl.length > 0,
-          requireCommercialContext: false
-        });
-
-        const currentPrice = currentRes.value || 0;
-        const oldPrice = oldRes.value || 0;
-        const loyaltyPrice = loyaltyRes.value || 0;
-
-        const effectivePrice = loyaltyPrice > 0 ? loyaltyPrice : currentPrice;
-        if (!Number.isFinite(effectivePrice) || effectivePrice <= 0 || effectivePrice >= 50000) return;
-
-        const normalPrice = oldPrice > effectivePrice ? oldPrice : (currentPrice > effectivePrice ? currentPrice : effectivePrice);
-        const promoPrice = !loyaltyPrice && normalPrice > effectivePrice ? effectivePrice : undefined;
-        const brand = card.find('.brand, .manufacturer, [data-qa="product-brand"]').first().text().trim() || undefined;
-        const barcode = card.attr('data-ean') || card.attr('data-sku') || undefined;
-        const imageUrl = this.extractCardImageUrl($, card, baseUrl);
-        const pkg = PriceExtractor.extractPackagingSafely(title);
-
-        const validation = PriceExtractor.validateOfferPrice({
-          title,
-          normalPrice,
-          promoPrice,
-          loyaltyPrice: loyaltyPrice > 0 ? loyaltyPrice : undefined,
-          effectivePrice,
-          packageQuantity: pkg.packageQuantity,
-          packageUnit: pkg.packageUnit,
-          rawPriceText: loyaltyPrice > 0 ? loyaltyText : currentText,
-          proofType: loyaltyPrice > 0 ? loyaltyRes.proofType : currentRes.proofType
-        });
-
-        if (validation.status === 'INVALID' || validation.status === 'MISSING') {
-          warnings.push(`Ofertă HTML generică respinsă (${title}): ${validation.reasons.join(' ')}`);
-          return;
+    // 2c. Extragere din stări JSON încorporate în paginile web moderne (__NEXT_DATA__, __NUXT__, __INITIAL_STATE__, <script type="application/json">)
+    const embeddedOffers = this.extractEmbeddedJsonOffers($, retailerId, baseUrl);
+    if (embeddedOffers.length > 0) {
+      const existingKeys = new Set(offers.map(o => `${o.rawTitle.toLowerCase()}__${o.effectivePrice.toFixed(2)}`));
+      for (const eo of embeddedOffers) {
+        const key = `${eo.rawTitle.toLowerCase()}__${eo.effectivePrice.toFixed(2)}`;
+        if (!existingKeys.has(key)) {
+          existingKeys.add(key);
+          offers.push(eo);
         }
-
-        const promoBadge = card.find('.badge, .promo-label, .reducere, .discount-tag').first().text().trim();
-        const isPromo = Boolean(promoPrice || loyaltyPrice || /reducere|promo|discount|oferta/i.test(card.text()));
-
-        seenTitles.add(titleKey);
-        offers.push({
-          rawTitle: title,
-          rawBrand: brand,
-          rawBarcode: barcode,
-          normalPrice,
-          promoPrice,
-          loyaltyPrice: loyaltyPrice > 0 ? loyaltyPrice : undefined,
-          effectivePrice,
-          currency: 'RON',
-          priceType: loyaltyPrice > 0 ? 'loyalty_card' : promoPrice ? 'promotional' : 'standard',
-          discountPercentage: normalPrice > effectivePrice ? Math.round(((normalPrice - effectivePrice) / normalPrice) * 100) : undefined,
-          packageQuantity: pkg.packageQuantity,
-          packageUnit: pkg.packageUnit,
-          weight: pkg.weight,
-          volume: pkg.volume,
-          packageSize: pkg.packageSize,
-          priceProofType: loyaltyPrice > 0 ? loyaltyRes.proofType : currentRes.proofType,
-          isPromo,
-          promoDetails: promoBadge || undefined,
-          loyaltyCardName: loyaltyPrice > 0 && retailerId ? `${retailerId.toUpperCase()} Card` : undefined,
-          loyaltyCardRequired: loyaltyPrice > 0,
-          imageUrl,
-          confidenceScore: 0.78
-        });
-      });
+      }
     }
+
+    // 3. Parsare generică HTML carduri + tabele de prețuri (pentru orice pagină web de retailer sau catalog HTML)
+    const seenKeys = new Set<string>(offers.map(o => `${o.rawTitle.toLowerCase()}__${o.effectivePrice.toFixed(2)}`));
+    const seenTitles = new Set<string>(offers.map(o => o.rawTitle.toLowerCase()));
+
+    $('.product-card, .product-item, .product-tile, .product-box, [data-product-id], [data-testid*="product"], [class*="product"], [class*="offer"], [class*="card"], article, li[class*="item"]').each((_, el) => {
+      const card = $(el);
+      // Nu re-parsăm containere dedicate care au fost deja extrase cu selectori exacți ai retailerului
+      if (
+        card.is('[data-grid-data], .k-product-tile, .product_info, [data-test="product-tile"]') ||
+        card.find('[data-grid-data], .k-product-tile, .product_info, [data-test="product-tile"]').length > 0
+      ) {
+        return;
+      }
+
+      const title = card.find('h2, h3, h4, .product-name, .product-title, .title, .name, [data-qa="product-title"], [class*="title"], [class*="name"]').first().text().replace(/\s+/g, ' ').trim();
+      if (title.length < 3 || PriceExtractor.isNoiseOrNonProductTitle(title)) return;
+
+      const titleKey = title.toLowerCase();
+      if (seenTitles.has(titleKey)) return;
+
+      const currentPriceEl = card.find(
+        '.current-price, .promo-price, .sale-price, [data-qa="price-current"], [class*="price"]:not([class*="old"]):not([class*="original"]):not([class*="strike"]):not([class*="unit"]):not([class*="base"]):not([class*="per-kg"]):not([class*="per-l"]):not([class*="weight"]):not([class*="qty"]), .pret, .valoare'
+      ).first();
+      const oldPriceEl = card.find('.old-price, .original-price, .cut-price, .pret-vechi, [data-qa="price-original"], [class*="old-price"], [class*="original-price"], del, s').first();
+      const loyaltyPriceEl = card.find('.loyalty-price, .card-price, .pret-card, [data-qa="price-loyalty"]').first();
+
+      const currentText = this.extractFormattedPriceText($, currentPriceEl);
+      const oldText = this.extractFormattedPriceText($, oldPriceEl);
+      const loyaltyText = this.extractFormattedPriceText($, loyaltyPriceEl);
+
+      const currentRes = PriceExtractor.extractPriceWithContext(currentText, {
+        isPriceElement: currentPriceEl.length > 0,
+        requireCommercialContext: false
+      });
+      const oldRes = PriceExtractor.extractPriceWithContext(oldText, {
+        isPriceElement: oldPriceEl.length > 0,
+        requireCommercialContext: false
+      });
+      const loyaltyRes = PriceExtractor.extractPriceWithContext(loyaltyText, {
+        isPriceElement: loyaltyPriceEl.length > 0,
+        requireCommercialContext: false
+      });
+
+      const currentPrice = currentRes.value || 0;
+      const oldPrice = oldRes.value || 0;
+      const loyaltyPrice = loyaltyRes.value || 0;
+
+      const effectivePrice = loyaltyPrice > 0 ? loyaltyPrice : currentPrice;
+      if (!Number.isFinite(effectivePrice) || effectivePrice <= 0 || effectivePrice >= 50000) return;
+
+      const normalPrice = oldPrice > effectivePrice ? oldPrice : (currentPrice > effectivePrice ? currentPrice : effectivePrice);
+      const promoPrice = !loyaltyPrice && normalPrice > effectivePrice ? effectivePrice : undefined;
+      const brand = card.find('.brand, .manufacturer, [data-qa="product-brand"]').first().text().trim() || undefined;
+      const barcode = card.attr('data-ean') || card.attr('data-sku') || undefined;
+      const imageUrl = this.extractCardImageUrl($, card, baseUrl);
+      const pkg = PriceExtractor.extractPackagingSafely(title);
+
+      const validation = PriceExtractor.validateOfferPrice({
+        title,
+        normalPrice,
+        promoPrice,
+        loyaltyPrice: loyaltyPrice > 0 ? loyaltyPrice : undefined,
+        effectivePrice,
+        packageQuantity: pkg.packageQuantity,
+        packageUnit: pkg.packageUnit,
+        rawPriceText: loyaltyPrice > 0 ? loyaltyText : currentText,
+        proofType: loyaltyPrice > 0 ? loyaltyRes.proofType : currentRes.proofType
+      });
+
+      if (validation.status === 'INVALID' || validation.status === 'MISSING') {
+        warnings.push(`Ofertă HTML generică respinsă (${title}): ${validation.reasons.join(' ')}`);
+        return;
+      }
+
+      const promoBadge = card.find('.badge, .promo-label, .reducere, .discount-tag').first().text().trim();
+      const isPromo = Boolean(promoPrice || loyaltyPrice || /reducere|promo|discount|oferta/i.test(card.text()));
+      const key = `${titleKey}__${effectivePrice.toFixed(2)}`;
+      if (seenKeys.has(key)) return;
+
+      seenKeys.add(key);
+      seenTitles.add(titleKey);
+      offers.push({
+        rawTitle: title,
+        rawBrand: brand,
+        rawBarcode: barcode,
+        normalPrice,
+        promoPrice,
+        loyaltyPrice: loyaltyPrice > 0 ? loyaltyPrice : undefined,
+        effectivePrice,
+        currency: 'RON',
+        priceType: loyaltyPrice > 0 ? 'loyalty_card' : promoPrice ? 'promotional' : 'standard',
+        discountPercentage: normalPrice > effectivePrice ? Math.round(((normalPrice - effectivePrice) / normalPrice) * 100) : undefined,
+        packageQuantity: pkg.packageQuantity,
+        packageUnit: pkg.packageUnit,
+        weight: pkg.weight,
+        volume: pkg.volume,
+        packageSize: pkg.packageSize,
+        priceProofType: loyaltyPrice > 0 ? loyaltyRes.proofType : currentRes.proofType,
+        isPromo,
+        promoDetails: promoBadge || undefined,
+        loyaltyCardName: loyaltyPrice > 0 && retailerId ? `${retailerId.toUpperCase()} Card` : undefined,
+        loyaltyCardRequired: loyaltyPrice > 0,
+        imageUrl,
+        sourcePageUrl: baseUrl,
+        confidenceScore: 0.78
+      });
+    });
+
+    // 3b. Extragere din tabele HTML de oferte/prețuri (<tr> cu denumire + preț în celule)
+    $('table tr').each((_, rowEl) => {
+      const cells = $(rowEl).find('td');
+      if (cells.length < 2) return;
+      const cellTexts = cells.toArray().map(c => $(c).text().replace(/\s+/g, ' ').trim()).filter(Boolean);
+      if (cellTexts.length < 2) return;
+
+      let titleCell = '';
+      let priceVal: number | null = null;
+      let priceProof: PriceProofType = 'none';
+      let rawPriceTxt = '';
+
+      for (const txt of cellTexts) {
+        const res = PriceExtractor.extractPriceWithContext(txt, { requireCommercialContext: true });
+        if (res.value && res.value > 0 && priceVal === null) {
+          priceVal = res.value;
+          priceProof = res.proofType;
+          rawPriceTxt = txt;
+        } else if (!titleCell && txt.length >= 3 && !PriceExtractor.isNoiseOrNonProductTitle(txt) && !/^\d+(?:[.,]\d+)?\s*(?:lei|ron)?$/i.test(txt)) {
+          titleCell = txt;
+        }
+      }
+
+      if (!titleCell || !priceVal || priceVal <= 0 || priceVal >= 50000) return;
+      const tKey = titleCell.toLowerCase();
+      const k = `${tKey}__${priceVal.toFixed(2)}`;
+      if (seenKeys.has(k) || seenTitles.has(tKey)) return;
+
+      const pkg = PriceExtractor.extractPackagingSafely(titleCell);
+      const check = PriceExtractor.validateOfferPrice({
+        title: titleCell,
+        normalPrice: priceVal,
+        effectivePrice: priceVal,
+        packageQuantity: pkg.packageQuantity,
+        packageUnit: pkg.packageUnit,
+        rawPriceText: rawPriceTxt,
+        proofType: priceProof
+      });
+      if (check.status === 'INVALID' || check.status === 'MISSING') return;
+
+      seenKeys.add(k);
+      seenTitles.add(tKey);
+      offers.push({
+        rawTitle: titleCell,
+        normalPrice: priceVal,
+        effectivePrice: priceVal,
+        currency: 'RON',
+        packageQuantity: pkg.packageQuantity,
+        packageUnit: pkg.packageUnit,
+        weight: pkg.weight,
+        volume: pkg.volume,
+        packageSize: pkg.packageSize,
+        priceProofType: priceProof,
+        isPromo: /promo|reducere|oferta/i.test($(rowEl).text()),
+        sourcePageUrl: baseUrl,
+        confidenceScore: 0.74
+      });
+    });
 
     if (offers.length === 0) {
       const seenProducts = new Set<string>();
@@ -751,10 +911,517 @@ export class CatalogParserEngine {
   }
 
   /**
-   * Parsează cataloage PDF (folosind pdf-parse și extragere euristică de oferte din text și tabele)
+   * Reconstruiește textul de preț din elemente cu zecimale în <sup> / <span> (ex: 12<sup>99</sup> lei -> "12.99 lei")
    */
-  static async parsePdfCatalog(pdfBuffer: Buffer): Promise<ParseResult> {
+  private static extractFormattedPriceText($: cheerio.CheerioAPI, el: cheerio.Cheerio<any>): string {
+    if (!el || el.length === 0) return '';
+    const sup = el.find('sup, .decimals, .price-decimals, .cents, .bani').first();
+    if (sup.length > 0) {
+      const decDigits = sup.text().replace(/[^\d]/g, '');
+      const clone = el.clone();
+      clone.find('sup, .decimals, .price-decimals, .cents, .bani').remove();
+      const intDigits = clone.text().replace(/[^\d]/g, '');
+      if (intDigits && decDigits.length === 2) {
+        const hasCurrency = /\b(?:lei|ron)\b/i.test(el.text());
+        return `${intDigits}.${decDigits}${hasCurrency ? ' lei' : ''}`;
+      }
+    }
+    return el.text().replace(/\s+/g, ' ').trim();
+  }
+
+  /**
+   * Extrage oferte din stări JSON încorporate în pagini SSR/SPA (__NEXT_DATA__, __NUXT__, __INITIAL_STATE__, <script type="application/json">)
+   */
+  private static extractEmbeddedJsonOffers($: cheerio.CheerioAPI, retailerId?: string, baseUrl?: string): RawParsedOffer[] {
+    const collected: RawParsedOffer[] = [];
+    const seen = new Set<string>();
+
+    const tryJsonPayload = (rawJson: string) => {
+      try {
+        const parsed = JSON.parse(rawJson);
+        const res = this.parseApiJsonCatalogObject(parsed, retailerId, baseUrl);
+        for (const o of res) {
+          const k = `${o.rawTitle.toLowerCase()}__${o.effectivePrice.toFixed(2)}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            collected.push(o);
+          }
+        }
+      } catch {
+        // ignore non-parseable embedded JSON
+      }
+    };
+
+    $('script#__NEXT_DATA__, script[type="application/json"]:not([type="application/ld+json"])').each((_, script) => {
+      const raw = $(script).html() || '';
+      if (raw.length > 10 && raw.length < 8_000_000) {
+        tryJsonPayload(raw);
+      }
+    });
+
+    $('script:not([type]), script[type="text/javascript"]').each((_, script) => {
+      const raw = $(script).html() || '';
+      if (!raw || raw.length > 5_000_000) return;
+      const stateMatch = raw.match(/window\.__(?:INITIAL_STATE__|PRELOADED_STATE__|NUXT__|APOLLO_STATE__|CATALOG_DATA__)__\s*=\s*(\{[\s\S]*\})\s*;?/);
+      if (stateMatch && stateMatch[1]) {
+        tryJsonPayload(stateMatch[1]);
+      }
+    });
+
+    return collected;
+  }
+
+  /**
+   * Parsează payload-uri JSON / API REST (inclusiv VTEX, Publitas, Schema.org, array-uri și structuri imbricate)
+   */
+  static parseApiJsonCatalog(jsonText: string, retailerId?: string, baseUrl?: string): ParseResult {
     try {
+      const parsed = JSON.parse(jsonText);
+      if (retailerId === 'mega-image' && (Array.isArray(parsed) || Array.isArray(parsed?.spreads))) {
+        const megaRes = this.parseMegaImageCatalog(jsonText, baseUrl);
+        if (megaRes.offers.length > 0) {
+          return { ...megaRes, format: 'api' };
+        }
+      }
+      if (retailerId === 'auchan' && (Array.isArray(parsed) || Array.isArray(parsed?.products))) {
+        const hasVtexShape = (Array.isArray(parsed) ? parsed[0] : parsed?.products?.[0])?.items?.[0]?.sellers?.[0]?.commertialOffer;
+        if (hasVtexShape) {
+          const auchanRes = this.parseAuchanOnlineStore(jsonText, baseUrl);
+          if (auchanRes.offers.length > 0) {
+            return { ...auchanRes, format: 'api' };
+          }
+        }
+      }
+
+      const offers = this.parseApiJsonCatalogObject(parsed, retailerId, baseUrl);
+      return {
+        success: offers.length > 0,
+        offers,
+        totalExtracted: offers.length,
+        format: 'api',
+        error: offers.length === 0 ? 'Răspunsul JSON/API nu conține oferte cu denumire și preț valid.' : undefined
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        offers: [],
+        totalExtracted: 0,
+        format: 'api',
+        error: `JSON/API invalid: ${err.message}`
+      };
+    }
+  }
+
+  private static parseApiJsonCatalogObject(parsed: any, retailerId?: string, baseUrl?: string): RawParsedOffer[] {
+    const offers: RawParsedOffer[] = [];
+    const seen = new Set<string>();
+
+    // Verifică întâi dacă există noduri Schema.org Product
+    const jsonLdOffers: RawParsedOffer[] = [];
+    this.extractOffersFromJsonLdNode(parsed, jsonLdOffers, baseUrl);
+    for (const o of jsonLdOffers) {
+      const k = `${o.rawTitle.toLowerCase()}__${o.effectivePrice.toFixed(2)}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        offers.push(o);
+      }
+    }
+
+    // Colectăm array-urile candidate de produse din obiectul JSON (max adâncime 5)
+    const candidateItems: any[] = [];
+    const visited = new Set<any>();
+    const collectCandidates = (node: any, depth: number) => {
+      if (!node || typeof node !== 'object' || depth > 5 || visited.has(node)) return;
+      visited.add(node);
+      if (Array.isArray(node)) {
+        for (const el of node) {
+          if (el && typeof el === 'object' && !Array.isArray(el)) {
+            candidateItems.push(el);
+          } else if (Array.isArray(el)) {
+            collectCandidates(el, depth + 1);
+          }
+        }
+        return;
+      }
+      const priorityKeys = ['items', 'products', 'offers', 'data', 'results', 'records', 'catalog', 'entries', 'rows', 'articles', 'hits', 'nodes', 'edges', 'props', 'pageProps'];
+      for (const pk of priorityKeys) {
+        if (pk in node) {
+          collectCandidates(node[pk], depth + 1);
+        }
+      }
+      if (depth <= 2) {
+        for (const [k, v] of Object.entries(node)) {
+          if (!priorityKeys.includes(k) && v && typeof v === 'object') {
+            collectCandidates(v, depth + 1);
+          }
+        }
+      }
+    };
+    collectCandidates(parsed, 0);
+
+    for (const rawItem of candidateItems) {
+      const item = rawItem?.node && typeof rawItem.node === 'object' ? rawItem.node : rawItem;
+      if (!item || typeof item !== 'object') continue;
+
+      // Suport VTEX direct în array API
+      if (item.productName && item.items?.[0]?.sellers?.[0]?.commertialOffer) {
+        const commOffer = item.items[0].sellers[0].commertialOffer;
+        const vPrice = this.parseNumericPrice(commOffer.Price);
+        if (vPrice > 0) {
+          const listP = this.parseNumericPrice(commOffer.ListPrice);
+          const normalPrice = listP > vPrice ? listP : vPrice;
+          const pkg = PriceExtractor.extractPackagingSafely(String(item.productName));
+          const title = String(item.productName).trim();
+          const k = `${title.toLowerCase()}__${vPrice.toFixed(2)}`;
+          if (!seen.has(k) && !PriceExtractor.isNoiseOrNonProductTitle(title)) {
+            seen.add(k);
+            offers.push({
+              rawTitle: title,
+              rawBrand: typeof item.brand === 'string' ? item.brand : undefined,
+              rawBarcode: item.items[0].ean ? String(item.items[0].ean) : undefined,
+              rawCategory: Array.isArray(item.categories) ? String(item.categories[0]) : undefined,
+              normalPrice,
+              promoPrice: normalPrice > vPrice ? vPrice : undefined,
+              effectivePrice: vPrice,
+              currency: 'RON',
+              discountPercentage: normalPrice > vPrice ? Math.round(((normalPrice - vPrice) / normalPrice) * 100) : undefined,
+              packageQuantity: pkg.packageQuantity,
+              packageUnit: pkg.packageUnit,
+              weight: pkg.weight,
+              volume: pkg.volume,
+              packageSize: pkg.packageSize,
+              priceProofType: 'explicit_field',
+              isPromo: normalPrice > vPrice,
+              imageUrl: this.resolveImageUrl(item.items[0].images?.[0]?.imageUrl, baseUrl),
+              sourcePageUrl: baseUrl,
+              confidenceScore: 0.94
+            });
+          }
+          continue;
+        }
+      }
+
+      const titleRaw =
+        item.rawTitle ??
+        item.title ??
+        item.name ??
+        item.productName ??
+        item.product_name ??
+        item.denumire ??
+        item.label ??
+        item.keyfacts?.fullTitle ??
+        item.keyfacts?.title;
+      const title = typeof titleRaw === 'string' ? titleRaw.replace(/\s+/g, ' ').trim() : '';
+      if (!title || title.length < 3 || PriceExtractor.isNoiseOrNonProductTitle(title)) continue;
+
+      const rawLoyalty =
+        item.loyaltyPrice ??
+        item.loyalty_price ??
+        item.cardPrice ??
+        item.card_price ??
+        item.pret_card ??
+        item.prices?.loyalty;
+      const rawPromo =
+        item.promoPrice ??
+        item.promo_price ??
+        item.salePrice ??
+        item.sale_price ??
+        item.discountPrice ??
+        item.discount_price ??
+        item.prices?.promo ??
+        item.prices?.sale;
+      const rawEffective =
+        item.effectivePrice ??
+        item.effective_price ??
+        item.currentPrice ??
+        item.current_price ??
+        item.price?.price ??
+        item.price?.value ??
+        item.price?.amount ??
+        item.prices?.current ??
+        item.price ??
+        item.pret ??
+        item.valoare ??
+        item.amount;
+      const rawNormal =
+        item.normalPrice ??
+        item.normal_price ??
+        item.regularPrice ??
+        item.regular_price ??
+        item.listPrice ??
+        item.list_price ??
+        item.oldPrice ??
+        item.old_price ??
+        item.originalPrice ??
+        item.original_price ??
+        item.pret_normal ??
+        item.pret_vechi ??
+        item.prices?.regular ??
+        item.prices?.old;
+
+      const loyaltyPrice = this.parseNumericPrice(rawLoyalty) || undefined;
+      const promoCandidate = this.parseNumericPrice(rawPromo) || undefined;
+      const basePrice = this.parseNumericPrice(rawEffective);
+      const normalCandidate = this.parseNumericPrice(rawNormal);
+
+      const effectivePrice = loyaltyPrice || promoCandidate || basePrice;
+      if (!effectivePrice || effectivePrice <= 0 || effectivePrice >= 50000) continue;
+
+      const normalPrice = Math.max(normalCandidate || 0, basePrice || 0, effectivePrice);
+      const promoPrice = !loyaltyPrice && (promoCandidate || (normalPrice > effectivePrice)) ? effectivePrice : undefined;
+
+      const packagingHint = [
+        item.packageSize,
+        item.packaging,
+        item.unit,
+        item.packageUnit,
+        item.gramaj,
+        title
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const pkg = PriceExtractor.extractPackagingSafely(packagingHint);
+      const explicitQty = typeof item.packageQuantity === 'number' && item.packageQuantity > 0
+        ? item.packageQuantity
+        : (typeof item.quantity === 'number' && item.quantity > 0 ? item.quantity : pkg.packageQuantity);
+      const explicitUnit = typeof item.packageUnit === 'string' && ['g', 'kg', 'ml', 'l', 'buc', 'pachet'].includes(item.packageUnit.toLowerCase())
+        ? item.packageUnit.toLowerCase()
+        : pkg.packageUnit;
+
+      const check = PriceExtractor.validateOfferPrice({
+        title,
+        normalPrice,
+        promoPrice,
+        loyaltyPrice,
+        effectivePrice,
+        packageQuantity: explicitQty,
+        packageUnit: explicitUnit,
+        proofType: 'explicit_field'
+      });
+      if (check.status === 'INVALID' || check.status === 'MISSING') continue;
+
+      const key = `${title.toLowerCase()}__${effectivePrice.toFixed(2)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const disc = typeof item.discountPercentage === 'number'
+        ? Math.round(item.discountPercentage)
+        : (normalPrice > effectivePrice ? Math.round(((normalPrice - effectivePrice) / normalPrice) * 100) : undefined);
+
+      offers.push({
+        rawTitle: title,
+        rawBrand: typeof item.rawBrand === 'string' ? item.rawBrand : (typeof item.brand === 'string' ? item.brand : item.brand?.name),
+        rawBarcode: item.rawBarcode || item.ean || item.barcode || item.gtin || item.gtin13 || undefined,
+        retailerSku: item.retailerSku || item.sku || (item.id ? String(item.id) : undefined),
+        rawCategory: typeof item.rawCategory === 'string' ? item.rawCategory : (typeof item.category === 'string' ? item.category : item.category?.name),
+        normalPrice,
+        promoPrice,
+        loyaltyPrice,
+        effectivePrice,
+        currency: String(item.currency || 'RON').toUpperCase(),
+        priceType: loyaltyPrice ? 'loyalty_card' : promoPrice ? 'promotional' : 'standard',
+        discountPercentage: disc,
+        packageQuantity: explicitQty,
+        packageUnit: explicitUnit,
+        weight: pkg.weight,
+        volume: pkg.volume,
+        packageSize: pkg.packageSize,
+        priceProofType: 'explicit_field',
+        isPromo: Boolean(item.isPromo || promoPrice || loyaltyPrice || (disc && disc > 0)),
+        promoDetails: typeof item.promoDetails === 'string' ? item.promoDetails : undefined,
+        loyaltyCardName: typeof item.loyaltyCardName === 'string'
+          ? item.loyaltyCardName
+          : (loyaltyPrice && retailerId ? `${retailerId.toUpperCase()} Card` : undefined),
+        loyaltyCardRequired: Boolean(loyaltyPrice || item.loyaltyCardRequired),
+        validFrom: typeof item.validFrom === 'string' ? item.validFrom.slice(0, 10) : undefined,
+        validUntil: typeof item.validUntil === 'string' ? item.validUntil.slice(0, 10) : undefined,
+        imageUrl: this.resolveImageUrl(item.imageUrl ?? item.image ?? item.img ?? item.thumbnailUrl, baseUrl),
+        catalogUrl: typeof item.catalogUrl === 'string' ? item.catalogUrl : (typeof item.url === 'string' ? item.url : baseUrl),
+        sourcePageUrl: baseUrl,
+        confidenceScore: 0.92
+      });
+    }
+
+    return offers;
+  }
+
+  /**
+   * Extragere multimodală prin Gemini (exclusiv server-side când GEMINI_API_KEY este configurat)
+   * pentru PDF-uri scanate fără strat de text sau imagini de revistă promoțională (PNG/JPG/WEBP/AVIF).
+   */
+  static async extractOffersWithGeminiMultimodal(
+    fileBuffer: Buffer,
+    mimeType: string,
+    retailerId?: string,
+    baseUrl?: string
+  ): Promise<ParseResult> {
+    const format: CatalogFormat = mimeType === 'application/pdf' ? 'pdf' : 'image';
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey) {
+      return {
+        success: false,
+        offers: [],
+        totalExtracted: 0,
+        format,
+        ocrConfidence: 0,
+        error: mimeType === 'application/pdf'
+          ? 'Documentul PDF pare scanat fără strat de text, iar GEMINI_API_KEY nu este configurat pe server pentru OCR multimodal.'
+          : 'Extracția din imagini de revistă necesită configurarea GEMINI_API_KEY pe server.'
+      };
+    }
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build'
+          }
+        }
+      });
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: [
+          {
+            inlineData: {
+              mimeType,
+              data: fileBuffer.toString('base64')
+            }
+          },
+          {
+            text: `Extrage TOATE produsele comerciale cu preț clar vizibil în LEI/RON din acest catalog / revistă de supermarket${retailerId ? ` (${retailerId})` : ''}.
+Reguli stricte:
+- NU confunda gramajul/volumul/cantitatea (ex: 0,33 L, 500 g, 1 kg, 250 ml) sau procentul de reducere (-30%) cu prețul.
+- Returnează prețurile numerice exacte (effectivePrice, normalPrice dacă există preț tăiat, loyaltyPrice dacă există preț cu card de fidelitate).
+- Include brandul, cantitatea (ex: 500g, 1L) și perioada de valabilitate YYYY-MM-DD dacă sunt afișate.`
+          }
+        ],
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              offers: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    brand: { type: Type.STRING },
+                    packaging: { type: Type.STRING },
+                    effectivePrice: { type: Type.NUMBER },
+                    normalPrice: { type: Type.NUMBER },
+                    loyaltyPrice: { type: Type.NUMBER },
+                    discountPercentage: { type: Type.NUMBER },
+                    loyaltyCardName: { type: Type.STRING },
+                    validFrom: { type: Type.STRING },
+                    validUntil: { type: Type.STRING }
+                  },
+                  required: ['title', 'effectivePrice']
+                }
+              }
+            }
+          }
+        }
+      });
+
+      const rawJsonText = response.text;
+      if (!rawJsonText) {
+        return {
+          success: false,
+          offers: [],
+          totalExtracted: 0,
+          format,
+          ocrConfidence: 20,
+          error: 'OCR multimodal nu a returnat conținut JSON.'
+        };
+      }
+
+      const parsed = JSON.parse(rawJsonText);
+      const rows = Array.isArray(parsed?.offers) ? parsed.offers : (Array.isArray(parsed) ? parsed : []);
+      const offers: RawParsedOffer[] = [];
+      const seen = new Set<string>();
+
+      for (const row of rows) {
+        const title = String(row?.title || '').replace(/\s+/g, ' ').trim();
+        const eff = typeof row?.effectivePrice === 'number' ? Number(row.effectivePrice.toFixed(2)) : 0;
+        if (!title || title.length < 3 || PriceExtractor.isNoiseOrNonProductTitle(title) || eff <= 0 || eff >= 50000) continue;
+
+        const norm = typeof row?.normalPrice === 'number' && row.normalPrice >= eff ? Number(row.normalPrice.toFixed(2)) : eff;
+        const loy = typeof row?.loyaltyPrice === 'number' && row.loyaltyPrice > 0 ? Number(row.loyaltyPrice.toFixed(2)) : undefined;
+        const pkg = PriceExtractor.extractPackagingSafely(`${row?.packaging || ''} ${title}`);
+
+        const check = PriceExtractor.validateOfferPrice({
+          title,
+          normalPrice: norm,
+          promoPrice: !loy && norm > eff ? eff : undefined,
+          loyaltyPrice: loy,
+          effectivePrice: eff,
+          packageQuantity: pkg.packageQuantity,
+          packageUnit: pkg.packageUnit,
+          proofType: 'explicit_field'
+        });
+        if (check.status === 'INVALID' || check.status === 'MISSING') continue;
+
+        const key = `${title.toLowerCase()}__${eff.toFixed(2)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        offers.push({
+          rawTitle: title,
+          rawBrand: typeof row?.brand === 'string' && row.brand.trim() ? row.brand.trim() : undefined,
+          normalPrice: norm,
+          promoPrice: !loy && norm > eff ? eff : undefined,
+          loyaltyPrice: loy,
+          effectivePrice: eff,
+          currency: 'RON',
+          priceType: loy ? 'loyalty_card' : (norm > eff ? 'promotional' : 'standard'),
+          discountPercentage: typeof row?.discountPercentage === 'number'
+            ? Math.round(row.discountPercentage)
+            : (norm > eff ? Math.round(((norm - eff) / norm) * 100) : undefined),
+          packageQuantity: pkg.packageQuantity,
+          packageUnit: pkg.packageUnit,
+          weight: pkg.weight,
+          volume: pkg.volume,
+          packageSize: pkg.packageSize,
+          priceProofType: 'explicit_field',
+          isPromo: Boolean(loy || norm > eff),
+          loyaltyCardName: typeof row?.loyaltyCardName === 'string' && row.loyaltyCardName.trim() ? row.loyaltyCardName.trim() : undefined,
+          loyaltyCardRequired: Boolean(loy),
+          validFrom: typeof row?.validFrom === 'string' ? row.validFrom.slice(0, 10) : undefined,
+          validUntil: typeof row?.validUntil === 'string' ? row.validUntil.slice(0, 10) : undefined,
+          sourcePageUrl: baseUrl,
+          confidenceScore: 0.86
+        });
+      }
+
+      return {
+        success: offers.length > 0,
+        offers,
+        totalExtracted: offers.length,
+        format,
+        ocrConfidence: offers.length > 0 ? 86 : 25,
+        error: offers.length === 0 ? 'Nu au fost identificate oferte valide prin OCR multimodal.' : undefined
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        offers: [],
+        totalExtracted: 0,
+        format,
+        ocrConfidence: 0,
+        error: `Eroare OCR multimodal: ${err.message}`
+      };
+    }
+  }
+
+  /**
+   * Parsează cataloage PDF (folosind pdf-parse, euristici extinse + fallback OCR multimodal Gemini pentru PDF-uri scanate)
+   */
+  static async parsePdfCatalog(pdfBuffer: Buffer, retailerId?: string, baseUrl?: string): Promise<ParseResult> {
+    try {
+      const hasPdfHeader = this.isPdfBuffer(pdfBuffer);
       let text = '';
       try {
         const pdfModule: any = await import('pdf-parse');
@@ -768,10 +1435,14 @@ export class CatalogParserEngine {
           text = res?.text || '';
         }
       } catch {
-        text = pdfBuffer.toString('utf-8');
+        // Dacă nu este un PDF binar, permitem textul brut UTF-8 (ex. fallback de text); pentru PDF-uri binare nu corupem cu octeți raw
+        text = hasPdfHeader ? '' : pdfBuffer.toString('utf-8');
       }
 
       if (!text.trim()) {
+        if (hasPdfHeader && process.env.GEMINI_API_KEY?.trim()) {
+          return await this.extractOffersWithGeminiMultimodal(pdfBuffer, 'application/pdf', retailerId, baseUrl);
+        }
         return {
           success: false,
           offers: [],
@@ -794,7 +1465,7 @@ export class CatalogParserEngine {
         };
       }
 
-      // Calcul scor încredere OCR/Text pe baza frecvenței termenilor specifici de retail alimentar
+      // Calcul scor încredere OCR/Text pe baza frecvenței termenilor specifici de retail
       const groceryKeywords = ['lei', 'ron', 'kg', 'buc', 'reducere', 'lapte', 'paine', 'carne', 'ulei', 'pret', 'oferta', 'feliat', 'bio'];
       let keywordHits = 0;
       const lowerText = text.toLowerCase();
@@ -808,7 +1479,7 @@ export class CatalogParserEngine {
       const products: RawCatalogProduct[] = [];
       const seenTitles = new Set<string>();
 
-      // Euristică 1: Linii cu preț explicit și monedă ("4,99 lei", "12.50 RON")
+      // Euristică 1: Linii cu preț explicit și monedă ("4,99 lei", "12.50 RON") sau preț pe linia următoare după titlu
       const priceRegex = /(\d+(?:[.,]\d{1,2}))\s*(?:lei|ron)\b/i;
 
       for (let i = 0; i < lines.length; i++) {
@@ -822,8 +1493,8 @@ export class CatalogParserEngine {
 
           let titleCandidate = line.replace(match[0], '').replace(/[.,\-_:;*]/g, ' ').trim();
 
-          // Dacă titlul pe aceeași linie e prea scurt, combină cu linia precedentă
-          if (titleCandidate.length < 3 && i > 0 && lines[i - 1].length >= 3) {
+          // Dacă titlul pe aceeași linie e prea scurt sau pare etichetă de preț ("Preț", "Doar"), combină cu linia precedentă
+          if ((titleCandidate.length < 3 || /^(?:pret|preț|doar|acum|oferta|ofertă)$/i.test(titleCandidate)) && i > 0 && lines[i - 1].length >= 3) {
             titleCandidate = lines[i - 1];
           }
 
@@ -856,14 +1527,63 @@ export class CatalogParserEngine {
                 packageSize: pkg.packageSize,
                 priceProofType: extracted.proofType,
                 isPromo,
+                sourcePageUrl: baseUrl,
                 confidenceScore: Math.round(ocrConfidence * 0.8) / 100
               });
+            }
+          }
+          continue;
+        }
+
+        // Euristică 1b: Preț separat între linii (ex: "12" pe linia i, "99" + "lei" pe linia i+1 sau titlu urmat de "12,99")
+        if (i >= 1 && i + 1 < lines.length && /^\d{1,4}$/.test(line) && /^\d{2}\s*(?:lei|ron)?$/i.test(lines[i + 1])) {
+          const decDigits = lines[i + 1].match(/^(\d{2})/)?.[1];
+          const joinedVal = decDigits ? Number.parseFloat(`${line}.${decDigits}`) : NaN;
+          const titleCandidate = lines[i - 1];
+          if (
+            Number.isFinite(joinedVal) &&
+            joinedVal > 0 &&
+            joinedVal < 50000 &&
+            titleCandidate.length >= 3 &&
+            !PriceExtractor.isNoiseOrNonProductTitle(titleCandidate) &&
+            !/^\d+(?:[.,]\d+)?$/.test(titleCandidate)
+          ) {
+            const pkg = PriceExtractor.extractPackagingSafely(titleCandidate);
+            const check = PriceExtractor.validateOfferPrice({
+              title: titleCandidate,
+              normalPrice: joinedVal,
+              effectivePrice: joinedVal,
+              packageQuantity: pkg.packageQuantity,
+              packageUnit: pkg.packageUnit,
+              rawPriceText: `${line}.${decDigits} lei`,
+              proofType: 'currency_label'
+            });
+            if (check.status !== 'INVALID' && check.status !== 'MISSING') {
+              const normKey = titleCandidate.toLowerCase();
+              if (!seenTitles.has(normKey)) {
+                seenTitles.add(normKey);
+                offers.push({
+                  rawTitle: titleCandidate,
+                  normalPrice: joinedVal,
+                  effectivePrice: joinedVal,
+                  currency: 'RON',
+                  packageQuantity: pkg.packageQuantity,
+                  packageUnit: pkg.packageUnit,
+                  weight: pkg.weight,
+                  volume: pkg.volume,
+                  packageSize: pkg.packageSize,
+                  priceProofType: 'currency_label',
+                  isPromo: false,
+                  sourcePageUrl: baseUrl,
+                  confidenceScore: 0.82
+                });
+              }
             }
           }
         }
       }
 
-      // Euristică 2: Cataloage de supermarket tip revistă/pliant (verificând strict separarea de cantități)
+      // Euristică 2: Cataloage de supermarket tip revistă/pliant (alimente, nealimentare, bricolaj, B2B)
       const disclaimers = [
         'limita stocului', 'consumului personal', 'toate imaginile', 'termeni si conditii',
         'studiu yougov', 'drepturi rezervate', 'oferta se aplica', 'reducerea este valabila',
@@ -871,13 +1591,16 @@ export class CatalogParserEngine {
         'de plastic', 'taxonomie', 'activitati economice', 'valabila in perioada'
       ];
 
-      const foodKeywords = [
+      const productKeywords = [
         'cafea', 'lapte', 'paine', 'pâine', 'carne', 'iaurt', 'ulei', 'bere', 'apa', 'apă',
         'orez', 'zahar', 'zahăr', 'faina', 'făină', 'cotlet', 'muschi', 'mușchi', 'salam',
         'cascaval', 'cașcaval', 'branza', 'brânză', 'unt', 'mere', 'banane', 'rosii', 'roșii',
         'cartofi', 'ceapa', 'ceapă', 'ciocolata', 'ciocolată', 'biscuiti', 'biscuiți', 'oua', 'ouă',
         'pui', 'somon', 'detergent', 'balsam', 'sampon', 'șampon', 'crenvursti', 'crenvurști',
-        'sunca', 'șuncă', 'file', 'pulpe', 'porc', 'vita', 'vită', 'legume', 'fructe'
+        'sunca', 'șuncă', 'file', 'pulpe', 'porc', 'vita', 'vită', 'legume', 'fructe',
+        'vin', 'suc', 'cola', 'ceai', 'smantana', 'smântână', 'kefir', 'pasta', 'paste',
+        'ton', 'conserve', 'hartie', 'hârtie', 'prosop', 'servetele', 'șervețele', 'hrana', 'hrană',
+        'tigaie', 'oala', 'oală', 'set', 'bormasina', 'bormașină', 'robot', 'aspirator', 'masina', 'mașină'
       ];
 
       for (let i = 0; i < lines.length; i++) {
@@ -887,8 +1610,9 @@ export class CatalogParserEngine {
         if (disclaimers.some(d => lower.includes(d)) || PriceExtractor.isNoiseOrNonProductTitle(line)) continue;
         if (line.length > 80 || line.length < 3) continue;
 
-        const hasKeyword = foodKeywords.some(kw => lower.includes(kw));
-        if (!hasKeyword) continue;
+        const hasKeyword = productKeywords.some(kw => lower.includes(kw));
+        const hasNextLineStandalonePrice = Boolean(lines[i + 1] && /^\d{1,4}[.,]\d{2}(?:\s*(?:lei|ron))?$/i.test(lines[i + 1]));
+        if (!hasKeyword && !hasNextLineStandalonePrice) continue;
 
         // Căutare preț în proximitate (+/- 4 linii), interzicând liniile urmate de unități fizice (ex: "0,33" urmat de "L")
         let foundPrice: number | null = null;
@@ -1007,9 +1731,17 @@ export class CatalogParserEngine {
               packageSize: pkg.packageSize,
               priceProofType: foundProof,
               isPromo: Boolean(promoPct),
+              sourcePageUrl: baseUrl,
               confidenceScore: 0.85
             });
           }
+        }
+      }
+
+      if (offers.length === 0 && hasPdfHeader && process.env.GEMINI_API_KEY?.trim()) {
+        const multimodalRes = await this.extractOffersWithGeminiMultimodal(pdfBuffer, 'application/pdf', retailerId, baseUrl);
+        if (multimodalRes.offers.length > 0) {
+          return multimodalRes;
         }
       }
 

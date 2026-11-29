@@ -236,11 +236,13 @@ export class StorageService {
           monthlySavingsGoal: 0,
           notificationsEnabled: false,
           defaultTransportCostEstimate: 0,
-          useLoyaltyCards: true
+          useLoyaltyCards: true,
+          loyaltyCards: []
         };
       }
       const parsed = JSON.parse(data);
       if (parsed.useLoyaltyCards === undefined) parsed.useLoyaltyCards = true;
+      if (!Array.isArray(parsed.loyaltyCards)) parsed.loyaltyCards = [];
       return parsed;
     } catch {
       return {
@@ -251,7 +253,8 @@ export class StorageService {
         monthlySavingsGoal: 0,
         notificationsEnabled: false,
         defaultTransportCostEstimate: 0,
-        useLoyaltyCards: true
+        useLoyaltyCards: true,
+        loyaltyCards: []
       };
     }
   }

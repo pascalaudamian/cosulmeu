@@ -1743,15 +1743,16 @@ export class PriceQualityMonitoringService {
   }
 
   /**
-   * Încarcă investigațiile salvate (din PROPOSED_015 dacă există, else din admin_audit_logs + memory).
+   * Încarcă investigațiile salvate (din 015_faza5_price_quality_monitoring.sql prin PostgreSQL sau Supabase REST service_role, cu fallback pe admin_audit_logs).
    */
   static async loadInvestigationsMap(): Promise<Map<string, PriceQualityInvestigationRecord>> {
     const merged = new Map<string, PriceQualityInvestigationRecord>(this.memoryInvestigations);
     const isIsolated = process.env.COSUL_MEU_ISOLATED_TEST === '1';
     if (isIsolated) return merged;
 
+    let loadedFromPrimaryTable = false;
     try {
-      const { getPool, DatabaseService } = await import('../db/index.js');
+      const { getPool, DatabaseService, getServerSupabaseClient } = await import('../db/index.js');
       const pool = getPool();
       if (pool) {
         try {
@@ -1773,26 +1774,62 @@ export class PriceQualityMonitoringService {
               investigatedAt: r.investigatedAt ? new Date(r.investigatedAt).toISOString() : new Date().toISOString()
             });
           }
-        } catch {
-          // Tabela PROPOSED_015 nu e aplicată încă — citim fallback din admin_audit_logs
-          const logs: AdminAuditLog[] = await DatabaseService.getAdminAuditLogs(200, 0);
-          for (let i = logs.length - 1; i >= 0; i--) {
-            const log = logs[i];
-            if (log.action === 'quality_anomaly_investigated' && log.targetId && log.details?.investigationStatus) {
-              merged.set(log.targetId, {
-                anomalyId: log.targetId,
-                anomalyKey: log.targetId,
-                investigationStatus: log.details.investigationStatus,
-                note: String(log.details.note || ''),
-                decision: log.details.decision || null,
-                investigatedBy: log.userEmail,
-                investigatedAt: log.createdAt
+          loadedFromPrimaryTable = true;
+        } catch (pgErr: any) {
+          console.warn('PriceQualityMonitoringService loadInvestigationsMap PG warning:', pgErr?.message || pgErr);
+        }
+      }
+
+      if (!loadedFromPrimaryTable) {
+        const serverSupabase = getServerSupabaseClient();
+        if (serverSupabase) {
+          const { data, error } = await serverSupabase
+            .from('price_quality_anomaly_investigations')
+            .select('anomaly_key, anomaly_id, investigation_status, admin_note, decision, investigated_by, investigated_at')
+            .order('investigated_at', { ascending: false })
+            .limit(500);
+          if (!error && Array.isArray(data)) {
+            for (const r of data as any[]) {
+              merged.set(r.anomaly_key, {
+                anomalyId: r.anomaly_id,
+                anomalyKey: r.anomaly_key,
+                investigationStatus: r.investigation_status,
+                note: r.admin_note,
+                decision: r.decision ?? null,
+                investigatedBy: r.investigated_by,
+                investigatedAt: r.investigated_at ? new Date(r.investigated_at).toISOString() : new Date().toISOString()
               });
             }
+            loadedFromPrimaryTable = true;
+          } else if (error && process.env.NODE_ENV === 'production') {
+            console.warn('PriceQualityMonitoringService Supabase investigations read warning:', error.message);
           }
         }
       }
-    } catch {}
+
+      if (!loadedFromPrimaryTable) {
+        // Tabela 015 nu e aplicată încă — citim fallback din admin_audit_logs
+        const logs: AdminAuditLog[] = await DatabaseService.getAdminAuditLogs(200, 0);
+        for (let i = logs.length - 1; i >= 0; i--) {
+          const log = logs[i];
+          if (log.action === 'quality_anomaly_investigated' && log.targetId && log.details?.investigationStatus) {
+            merged.set(log.targetId, {
+              anomalyId: log.targetId,
+              anomalyKey: log.targetId,
+              investigationStatus: log.details.investigationStatus,
+              note: String(log.details.note || ''),
+              decision: log.details.decision || null,
+              investigatedBy: log.userEmail,
+              investigatedAt: log.createdAt
+            });
+          }
+        }
+      }
+    } catch (err: any) {
+      if (process.env.NODE_ENV === 'production') {
+        console.error('PriceQualityMonitoringService loadInvestigationsMap failed:', err?.message || err);
+      }
+    }
 
     return merged;
   }
@@ -1801,7 +1838,7 @@ export class PriceQualityMonitoringService {
     const isIsolated = process.env.COSUL_MEU_ISOLATED_TEST === '1';
     if (!isIsolated) {
       try {
-        const { getPool, DatabaseService } = await import('../db/index.js');
+        const { getPool, DatabaseService, getServerSupabaseClient } = await import('../db/index.js');
         const pool = getPool();
         if (pool) {
           try {
@@ -1828,18 +1865,63 @@ export class PriceQualityMonitoringService {
                 runAt: r.runAt ? new Date(r.runAt).toISOString() : new Date().toISOString()
               }));
             }
-          } catch {
-            // Fallback pe admin_audit_logs dacă PROPOSED_015 nu este aplicată
-            const logs = await DatabaseService.getAdminAuditLogs(100, 0);
-            const fromAudit = logs
-              .filter(l => l.action === 'quality_monitoring_run' && l.details?.runSnapshot)
-              .map(l => l.details!.runSnapshot as PriceQualityMonitoringRun);
-            if (fromAudit.length > 0) {
-              return fromAudit.slice(0, limit);
-            }
+          } catch (pgErr: any) {
+            console.warn('PriceQualityMonitoringService loadMonitoringRuns PG warning:', pgErr?.message || pgErr);
           }
         }
-      } catch {}
+
+        const serverSupabase = getServerSupabaseClient();
+        if (serverSupabase) {
+          const { data, error } = await serverSupabase
+            .from('price_quality_monitoring_runs')
+            .select(
+              'id, run_at, triggered_by, trigger_type, interval_days, analyzed_observations_count, analyzed_offers_count, total_records_analyzed, suspicious_count, suspicious_pct, expired_offers_count, unverified_count, stale_count, excluded_count, anomalies_detected_count, canonical_issues_count, is_partial_sample, data_source, coverage_note_ro, status_distribution, duration_ms'
+            )
+            .order('run_at', { ascending: false })
+            .limit(limit);
+
+          if (!error && Array.isArray(data) && data.length > 0) {
+            return (data as any[]).map(r => ({
+              id: r.id,
+              runAt: r.run_at ? new Date(r.run_at).toISOString() : new Date().toISOString(),
+              triggeredBy: r.triggered_by,
+              triggerType: r.trigger_type,
+              intervalDays: r.interval_days,
+              analyzedObservationsCount: r.analyzed_observations_count,
+              analyzedOffersCount: r.analyzed_offers_count,
+              totalRecordsAnalyzed: r.total_records_analyzed,
+              suspiciousCount: r.suspicious_count,
+              suspiciousPct: Number(r.suspicious_pct),
+              expiredOffersCount: r.expired_offers_count,
+              unverifiedCount: r.unverified_count,
+              staleCount: r.stale_count,
+              excludedCount: r.excluded_count,
+              anomaliesDetectedCount: r.anomalies_detected_count,
+              canonicalIssuesCount: r.canonical_issues_count,
+              isPartialSample: Boolean(r.is_partial_sample),
+              dataSource: r.data_source,
+              coverageNoteRo: r.coverage_note_ro,
+              statusDistribution: r.status_distribution || emptyStatusCounts(),
+              durationMs: r.duration_ms
+            }));
+          } else if (error && process.env.NODE_ENV === 'production') {
+            console.warn('PriceQualityMonitoringService Supabase runs read warning:', error.message);
+          }
+        }
+
+        // Fallback pe admin_audit_logs dacă tabela 015 nu este aplicată încă
+        const logs = await DatabaseService.getAdminAuditLogs(100, 0);
+        const fromAudit = logs
+          .filter(l => l.action === 'quality_monitoring_run' && l.details?.runSnapshot)
+          .map(l => l.details!.runSnapshot as PriceQualityMonitoringRun);
+        if (fromAudit.length > 0) {
+          return fromAudit.slice(0, limit);
+        }
+      } catch (err: any) {
+        if (process.env.NODE_ENV === 'production') {
+          console.error('PriceQualityMonitoringService loadMonitoringRuns failed:', err?.message || err);
+        }
+      }
     }
 
     return this.memoryRuns.slice(0, limit);
@@ -1987,8 +2069,9 @@ export class PriceQualityMonitoringService {
     const isIsolated = process.env.COSUL_MEU_ISOLATED_TEST === '1';
 
     if (!isIsolated) {
+      let persistedRun = false;
       try {
-        const { getPool, DatabaseService } = await import('../db/index.js');
+        const { getPool, DatabaseService, getServerSupabaseClient } = await import('../db/index.js');
         const pool = getPool();
         if (pool) {
           try {
@@ -2024,8 +2107,43 @@ export class PriceQualityMonitoringService {
                 run.durationMs
               ]
             );
-          } catch {
-            // PROPOSED_015 nu este aplicată — audit log-ul conține runSnapshot
+            persistedRun = true;
+          } catch (pgErr: any) {
+            console.warn('PriceQualityMonitoringService executeMonitoringRun PG warning:', pgErr?.message || pgErr);
+          }
+        }
+
+        if (!persistedRun) {
+          const serverSupabase = getServerSupabaseClient();
+          if (serverSupabase) {
+            const { error } = await serverSupabase.from('price_quality_monitoring_runs').insert({
+              id: run.id,
+              run_at: run.runAt,
+              triggered_by: run.triggeredBy,
+              trigger_type: run.triggerType,
+              interval_days: run.intervalDays,
+              analyzed_observations_count: run.analyzedObservationsCount,
+              analyzed_offers_count: run.analyzedOffersCount,
+              total_records_analyzed: run.totalRecordsAnalyzed,
+              suspicious_count: run.suspiciousCount,
+              suspicious_pct: run.suspiciousPct,
+              expired_offers_count: run.expiredOffersCount,
+              unverified_count: run.unverifiedCount,
+              stale_count: run.staleCount,
+              excluded_count: run.excludedCount,
+              anomalies_detected_count: run.anomaliesDetectedCount,
+              canonical_issues_count: run.canonicalIssuesCount,
+              is_partial_sample: run.isPartialSample,
+              data_source: run.dataSource,
+              coverage_note_ro: run.coverageNoteRo,
+              status_distribution: run.statusDistribution,
+              duration_ms: run.durationMs
+            });
+            if (!error) {
+              persistedRun = true;
+            } else if (process.env.NODE_ENV === 'production') {
+              console.error('PriceQualityMonitoringService Supabase insert monitoring_run error:', error.message);
+            }
           }
         }
 
@@ -2039,11 +2157,20 @@ export class PriceQualityMonitoringService {
             totalRecordsAnalyzed: run.totalRecordsAnalyzed,
             anomaliesDetectedCount: run.anomaliesDetectedCount,
             suspiciousPct: run.suspiciousPct,
+            persistedInDedicatedTable: persistedRun,
             runSnapshot: run
           },
           ipAddress: params.ipAddress
         });
-      } catch {}
+
+        if (!persistedRun && !auditLog && process.env.NODE_ENV === 'production') {
+          console.error('PriceQualityMonitoringService: rularea nu a putut fi persistată nici în tabelul dedicat 015, nici în admin_audit_logs.');
+        }
+      } catch (err: any) {
+        if (process.env.NODE_ENV === 'production') {
+          console.error('PriceQualityMonitoringService executeMonitoringRun persistence error:', err?.message || err);
+        }
+      }
     }
 
     if (!auditLog) {
@@ -2111,8 +2238,9 @@ export class PriceQualityMonitoringService {
     const isIsolated = process.env.COSUL_MEU_ISOLATED_TEST === '1';
 
     if (!isIsolated) {
+      let persistedInvestigation = false;
       try {
-        const { getPool, DatabaseService } = await import('../db/index.js');
+        const { getPool, DatabaseService, getServerSupabaseClient } = await import('../db/index.js');
         const pool = getPool();
         if (pool) {
           try {
@@ -2147,8 +2275,43 @@ export class PriceQualityMonitoringService {
                 investigatedAt
               ]
             );
-          } catch {
-            // PROPOSED_015 nu e aplicată — admin_audit_logs păstrează starea completă
+            persistedInvestigation = true;
+          } catch (pgErr: any) {
+            console.warn('PriceQualityMonitoringService recordInvestigation PG warning:', pgErr?.message || pgErr);
+          }
+        }
+
+        if (!persistedInvestigation) {
+          const serverSupabase = getServerSupabaseClient();
+          if (serverSupabase) {
+            const { error } = await serverSupabase
+              .from('price_quality_anomaly_investigations')
+              .upsert(
+                {
+                  anomaly_key: anomalyKey,
+                  anomaly_id: params.anomalyId,
+                  anomaly_type: params.metadata?.anomalyType || 'unspecified',
+                  severity: params.metadata?.severity || 'medium',
+                  target_type: params.metadata?.targetType || 'observation',
+                  observation_id: params.metadata?.observationId || null,
+                  offer_id: params.metadata?.offerId || null,
+                  product_id: params.metadata?.productId || null,
+                  store_id: params.metadata?.storeId || null,
+                  source: params.metadata?.source || null,
+                  investigation_status: investigation.investigationStatus,
+                  admin_note: investigation.note,
+                  decision: investigation.decision,
+                  investigated_by: investigatedBy,
+                  investigated_at: investigatedAt,
+                  updated_at: new Date().toISOString()
+                },
+                { onConflict: 'anomaly_key' }
+              );
+            if (!error) {
+              persistedInvestigation = true;
+            } else if (process.env.NODE_ENV === 'production') {
+              console.error('PriceQualityMonitoringService Supabase upsert investigation error:', error.message);
+            }
           }
         }
 
@@ -2164,11 +2327,20 @@ export class PriceQualityMonitoringService {
             decision: investigation.decision,
             productId: params.metadata?.productId || null,
             storeId: params.metadata?.storeId || null,
+            persistedInDedicatedTable: persistedInvestigation,
             readOnlyPriceDataPreserved: true
           },
           ipAddress: params.ipAddress
         });
-      } catch {}
+
+        if (!persistedInvestigation && !auditLog && process.env.NODE_ENV === 'production') {
+          console.error('PriceQualityMonitoringService: investigația nu a putut fi persistată în DB.');
+        }
+      } catch (err: any) {
+        if (process.env.NODE_ENV === 'production') {
+          console.error('PriceQualityMonitoringService recordInvestigation persistence error:', err?.message || err);
+        }
+      }
     }
 
     if (!auditLog) {

@@ -2,6 +2,7 @@
 // Scheme Zod pentru validarea cererilor de audit și remediere prețuri
 
 import { z } from 'zod';
+import { validateBarcodeInput } from '../utils/barcodeGenerator.js';
 
 export const priceAuditCategorySchema = z.enum([
   'anomalies',
@@ -965,10 +966,106 @@ export const adminCatalogSourceStatusSchema = z.object({
   status: z.enum(['active', 'pending_authorization', 'disabled', 'error'])
 });
 
+export const adminCatalogSourceFormatSchema = z.enum([
+  'html',
+  'pdf',
+  'api',
+  'json',
+  'csv',
+  'xml',
+  'xlsx',
+  'image'
+]);
+
+export const adminCatalogSourceUpsertSchema = z.object({
+  id: z.string().trim().min(1).max(64).optional(),
+  retailerId: z.string().trim().min(1, 'Retailerul este obligatoriu.').max(64),
+  retailerName: z.string().trim().max(160).optional(),
+  name: z.string().trim().min(1, 'Numele sursei este obligatoriu.').max(255),
+  catalogUrl: z.string().trim().min(1, 'Adresa URL a catalogului este obligatorie.').max(2048),
+  format: adminCatalogSourceFormatSchema.default('html'),
+  status: z.enum(['active', 'pending_authorization', 'disabled', 'error']).default('active'),
+  updateFrequencyDays: z.coerce.number().int().min(1).max(365).default(7),
+  authRequired: z.boolean().default(false),
+  legalStatusNotice: z.string().trim().max(2000).optional()
+});
+
+export const adminCatalogDirectUploadSchema = z.object({
+  retailerId: z.string().trim().min(1, 'Retailerul este obligatoriu.').max(64),
+  sourceId: z.string().trim().max(64).optional(),
+  fileName: z.string().trim().min(1, 'Numele fișierului este obligatoriu.').max(255),
+  contentBase64: z.string().max(68_000_000).optional(),
+  contentText: z.string().max(20_000_000).optional(),
+  mimeType: z.string().trim().max(128).optional(),
+  format: z.enum(['auto', 'html', 'pdf', 'api', 'json', 'csv', 'xml', 'xlsx', 'image']).default('auto'),
+  title: z.string().trim().max(255).optional(),
+  validFrom: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).optional().or(z.literal('')),
+  validUntil: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).optional().or(z.literal('')),
+  autoPublishValidated: z.boolean().default(false)
+}).refine(data => Boolean(data.contentBase64 || data.contentText), {
+  message: 'Conținutul fișierului (contentBase64 sau contentText) este obligatoriu.'
+});
+
+export const adminCatalogDirectUrlImportSchema = z.object({
+  retailerId: z.string().trim().min(1, 'Retailerul este obligatoriu.').max(64),
+  url: z.string().trim().min(1, 'URL-ul sursei este obligatoriu.').max(2048),
+  format: z.enum(['auto', 'html', 'pdf', 'api', 'json', 'csv', 'xml']).default('auto'),
+  title: z.string().trim().max(255).optional(),
+  validFrom: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).optional().or(z.literal('')),
+  validUntil: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).optional().or(z.literal('')),
+  followLinks: z.boolean().default(true),
+  autoPublishValidated: z.boolean().default(false)
+});
+
 export const adminUserRoleUpdateSchema = z.object({
   role: z.enum(['user', 'admin'], {
     message: 'Rolul trebuie să fie "user" sau "admin".'
   }),
   reason: z.string().trim().max(300).optional()
 });
+
+// =========================================================================
+// User Loyalty Cards Wallet Validation
+// =========================================================================
+
+export const loyaltyBarcodeFormatSchema = z.enum(['EAN13', 'EAN8', 'CODE128', 'ITF']);
+
+export const loyaltyCardInputSchema = z
+  .object({
+    id: z
+      .string()
+      .trim()
+      .min(1)
+      .max(80)
+      .regex(/^[A-Za-z0-9_-]+$/, 'ID-ul cardului conține caractere invalide.')
+      .optional(),
+    retailerId: z
+      .string()
+      .trim()
+      .min(1, 'Selectează supermarketul.')
+      .max(60)
+      .regex(/^[a-z0-9-]+$/i, 'Identificatorul supermarketului este invalid.'),
+    retailerName: z.string().trim().min(1, 'Numele supermarketului este obligatoriu.').max(80),
+    cardName: z.string().trim().min(1, 'Numele cardului este obligatoriu.').max(80),
+    barcodeValue: z.string().trim().min(3, 'Codul de bare este prea scurt.').max(64),
+    barcodeFormat: z.enum(['AUTO', 'EAN13', 'EAN8', 'CODE128', 'ITF']).default('AUTO'),
+    notes: z.string().trim().max(120).optional().nullable()
+  })
+  .superRefine((val, ctx) => {
+    const check = validateBarcodeInput(val.barcodeValue, val.barcodeFormat);
+    if (!check.valid) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['barcodeValue'],
+        message: check.error || 'Cod de bare invalid.'
+      });
+    }
+  });
+
+export const loyaltyCardsPutSchema = z.object({
+  cards: z
+    .array(loyaltyCardInputSchema)
+    .max(30, 'Poți salva cel mult 30 de carduri de fidelitate în profil.')
+});
+
 

@@ -1,7 +1,7 @@
 // src/indexing/catalog/catalogTypes.ts
 // Tipuri de date pentru Catalog Importer: Descoperire, Descărcare, Parsare, Staging și Publicare
 
-export type CatalogFormat = 'pdf' | 'html' | 'csv' | 'xml' | 'xlsx';
+export type CatalogFormat = 'pdf' | 'html' | 'api' | 'json' | 'csv' | 'xml' | 'xlsx' | 'image';
 
 export type CatalogSourceStatus = 'active' | 'pending_authorization' | 'disabled' | 'error';
 

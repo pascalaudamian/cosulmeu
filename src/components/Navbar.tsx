@@ -21,7 +21,8 @@ import {
   Search,
   Sun,
   Moon,
-  Monitor
+  Monitor,
+  CreditCard
 } from 'lucide-react';
 import { ROMANIAN_CITIES } from '../data/mockData.js';
 import { UserProfile, PriceAlert, InAppPriceNotification, ThemeMode } from '../types.js';
@@ -43,6 +44,8 @@ interface NavbarProps {
   themeMode?: ThemeMode;
   isDarkMode?: boolean;
   onChangeTheme?: (theme: ThemeMode) => void;
+  onOpenLoyaltyCards?: () => void;
+  loyaltyCardsCount?: number;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -60,7 +63,9 @@ export const Navbar: React.FC<NavbarProps> = ({
   itemsCount,
   themeMode = 'light',
   isDarkMode = false,
-  onChangeTheme
+  onChangeTheme,
+  onOpenLoyaltyCards,
+  loyaltyCardsCount = 0
 }) => {
   const [showCityMenu, setShowCityMenu] = useState(false);
   const [showAlertsMenu, setShowAlertsMenu] = useState(false);
@@ -472,6 +477,26 @@ export const Navbar: React.FC<NavbarProps> = ({
                         <User className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
                         <span>Profilul meu & Setări</span>
                       </button>
+                      {onOpenLoyaltyCards && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowProfileMenu(false);
+                            onOpenLoyaltyCards();
+                          }}
+                          className="w-full text-left px-3 py-2 text-xs rounded-xl flex items-center justify-between text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                        >
+                          <span className="flex items-center gap-2">
+                            <CreditCard className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                            <span>Carduri de fidelitate</span>
+                          </span>
+                          {loyaltyCardsCount > 0 && (
+                            <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 tabular-nums">
+                              {loyaltyCardsCount}
+                            </span>
+                          )}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => handleNavigate('shopping-list')}
@@ -1127,6 +1152,27 @@ export const Navbar: React.FC<NavbarProps> = ({
                     <User className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
                     <span>Profilul meu & Setări</span>
                   </button>
+
+                  {onOpenLoyaltyCards && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileDrawerOpen(false);
+                        onOpenLoyaltyCards();
+                      }}
+                      className="w-full min-h-[44px] text-left px-3 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-between text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <CreditCard className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                        <span>Carduri de fidelitate</span>
+                      </span>
+                      {loyaltyCardsCount > 0 && (
+                        <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 tabular-nums">
+                          {loyaltyCardsCount}
+                        </span>
+                      )}
+                    </button>
+                  )}
                 </nav>
               </div>
 

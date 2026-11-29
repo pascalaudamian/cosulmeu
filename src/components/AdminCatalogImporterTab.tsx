@@ -83,9 +83,9 @@ const ALL_8_RETAILERS = [
   { id: 'carrefour', name: 'Carrefour România', format: 'HTML', defaultStatus: 'ACTIVE', color: 'sky' },
   { id: 'penny', name: 'Penny România', format: 'HTML', defaultStatus: 'ACTIVE', color: 'amber' },
   { id: 'auchan', name: 'Auchan România', format: 'Magazin Online & VTEX', defaultStatus: 'ACTIVE', color: 'rose' },
-  { id: 'profi', name: 'Profi Rom Food', format: 'PDF / WAF', defaultStatus: 'BLOCKED', color: 'emerald' },
+  { id: 'profi', name: 'Profi Rom Food', format: 'HTML & PDF / Web', defaultStatus: 'ACTIVE', color: 'emerald' },
   { id: 'mega-image', name: 'Mega Image', format: 'Publitas / HTML', defaultStatus: 'ACTIVE', color: 'red' },
-  { id: 'metro', name: 'Metro Cash & Carry', format: 'PDF / B2B', defaultStatus: 'BLOCKED', color: 'yellow' }
+  { id: 'metro', name: 'Metro Cash & Carry', format: 'HTML & PDF / B2B', defaultStatus: 'ACTIVE', color: 'yellow' }
 ];
 
 export const AdminCatalogImporterTab: React.FC<AdminCatalogImporterTabProps> = ({ adminToken }) => {
@@ -135,7 +135,7 @@ export const AdminCatalogImporterTab: React.FC<AdminCatalogImporterTabProps> = (
   const [newSourceUrl, setNewSourceUrl] = useState<string>('');
   const [newSourceName, setNewSourceName] = useState<string>('');
   const [newSourceRetailer, setNewSourceRetailer] = useState<string>('lidl');
-  const [newSourceFormat, setNewSourceFormat] = useState<'html' | 'pdf' | 'csv' | 'xml'>('html');
+  const [newSourceFormat, setNewSourceFormat] = useState<'html' | 'pdf' | 'api' | 'json' | 'csv' | 'xml'>('html');
   const [isSubmittingSource, setIsSubmittingSource] = useState<boolean>(false);
 
   // Clipboard indicator
@@ -501,14 +501,14 @@ export const AdminCatalogImporterTab: React.FC<AdminCatalogImporterTabProps> = (
       const errs = importErrors.filter(e => e.retailerId === ret.id);
 
       // Operational status resolution
-      let status: 'ACTIVE' | 'RUNNING' | 'DEGRADED' | 'FAILED' | 'DISABLED' | 'WAITING_FOR_AUTHORIZATION' | 'BLOCKED' = 'DISABLED';
+      let status: 'ACTIVE' | 'RUNNING' | 'DEGRADED' | 'FAILED' | 'DISABLED' | 'WAITING_FOR_AUTHORIZATION' = 'DISABLED';
       if (src) {
         if (src.status === 'active') {
           status = runs[0]?.status === 'running' ? 'RUNNING' : runs[0]?.status === 'failed' ? 'DEGRADED' : 'ACTIVE';
         } else if (src.status === 'pending_authorization') {
           status = 'WAITING_FOR_AUTHORIZATION';
         } else if (src.status === 'disabled') {
-          status = ret.defaultStatus === 'BLOCKED' ? 'BLOCKED' : 'DISABLED';
+          status = 'DISABLED';
         } else if (src.status === 'error') {
           status = 'FAILED';
         }
@@ -1109,7 +1109,7 @@ export const AdminCatalogImporterTab: React.FC<AdminCatalogImporterTabProps> = (
                                 ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-900/60'
                                 : row.status === 'WAITING_FOR_AUTHORIZATION'
                                 ? 'bg-sky-100 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300 border-sky-300 dark:border-sky-900/60'
-                                : row.status === 'BLOCKED'
+                                : row.status === 'FAILED'
                                 ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 border-rose-300 dark:border-rose-900/60'
                                 : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700'
                             }`}
@@ -1235,7 +1235,7 @@ export const AdminCatalogImporterTab: React.FC<AdminCatalogImporterTabProps> = (
                       ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-900/60'
                       : ret.status === 'WAITING_FOR_AUTHORIZATION'
                       ? 'bg-sky-100 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300 border-sky-300 dark:border-sky-900/60'
-                      : ret.status === 'BLOCKED'
+                      : ret.status === 'FAILED'
                       ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 border-rose-300 dark:border-rose-900/60'
                       : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700'
                   }`}
@@ -1889,7 +1889,7 @@ export const AdminCatalogImporterTab: React.FC<AdminCatalogImporterTabProps> = (
                 Persistență Duală
               </div>
               <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                Dacă variabila <code className="px-1 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-200">DATABASE_URL</code> este prezentă, toate operațiunile scriu tranzacțional în PostgreSQL. În caz contrar, se folosește stocarea locală de rezervă (StorageService).
+                Când conexiunea PostgreSQL este configurată pe server, toate operațiunile scriu tranzacțional în baza de date. În caz contrar, se folosește stocarea locală de rezervă (StorageService).
               </p>
             </div>
           </div>
@@ -2242,6 +2242,8 @@ export const AdminCatalogImporterTab: React.FC<AdminCatalogImporterTabProps> = (
                 >
                   <option value="html">HTML (Carduri web sau pagină promoțională)</option>
                   <option value="pdf">PDF (Revistă scanată sau digitală)</option>
+                  <option value="api">API / JSON (Feed autorizat sau endpoint JSON)</option>
+                  <option value="json">JSON (Export structurat produse)</option>
                   <option value="csv">CSV (Export tabelar de prețuri)</option>
                   <option value="xml">XML (Feed de oferte)</option>
                 </select>

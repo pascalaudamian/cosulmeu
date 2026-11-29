@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   User,
   MapPin,
@@ -24,18 +24,20 @@ import {
   Moon,
   Monitor,
   Palette,
-  Wallet
+  Wallet,
+  CreditCard
 } from 'lucide-react';
-import { PersonalBudgetSettings, Product, Receipt, UserProfile, ThemeMode } from '../types.js';
+import { LoyaltyCard, PersonalBudgetSettings, Product, Receipt, UserProfile, ThemeMode } from '../types.js';
 import { StorageService } from '../services/StorageService.js';
 import { ROMANIAN_CITIES, STORES } from '../data/mockData.js';
 import { useAuth } from '../auth/AuthProvider.js';
 import { supabase } from '../lib/supabase.js';
 import { ProfileGdprSection } from './ProfileGdprSection.js';
 import { PersonalBudgetSection } from './PersonalBudgetSection.js';
+import { LoyaltyCardsSection } from './LoyaltyCardsSection.js';
 import type { LegalRoutePath } from '../config/legalConfig.js';
 
-export type ProfileTab = 'profile' | 'budget' | 'privacy';
+export type ProfileTab = 'profile' | 'loyalty' | 'budget' | 'privacy';
 
 interface ProfileViewProps {
   userProfile: UserProfile;
@@ -52,6 +54,7 @@ interface ProfileViewProps {
   catalogProducts?: Product[];
   accessToken?: string;
   onSaveBudgetSettings?: (next: PersonalBudgetSettings) => void | Promise<void>;
+  onSaveLoyaltyCards?: (nextCards: LoyaltyCard[]) => void | Promise<void>;
 }
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
@@ -68,13 +71,22 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   receipts = [],
   catalogProducts = [],
   accessToken,
-  onSaveBudgetSettings
+  onSaveBudgetSettings,
+  onSaveLoyaltyCards
 }) => {
   const { user, signOut, updatePassword } = useAuth();
   const [activeTab, setActiveTab] = useState<ProfileTab>(initialTab);
   const [profile, setProfile] = useState<UserProfile>(userProfile);
   const [savedFeedback, setSavedFeedback] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    setProfile(userProfile);
+  }, [userProfile]);
 
   // Avatar upload state
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -312,6 +324,26 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         >
           <User className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
           <span>Profil și preferințe</span>
+        </button>
+
+        <button
+          id="profile-tab-loyalty"
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'loyalty'}
+          aria-controls="profile-panel-loyalty"
+          onClick={() => setActiveTab('loyalty')}
+          className={`flex-1 min-w-[180px] px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 transition-all cursor-pointer ${
+            activeTab === 'loyalty'
+              ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs border border-slate-200/80 dark:border-slate-700'
+              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+          }`}
+        >
+          <CreditCard className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+          <span>
+            Carduri de fidelitate
+            {(profile.loyaltyCards?.length || 0) > 0 ? ` (${profile.loyaltyCards!.length})` : ''}
+          </span>
         </button>
 
         <button
@@ -815,6 +847,33 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 : ' Ai acces privat deplin la listele personale, bonuri scanate și alerte, protejate prin PostgreSQL Row Level Security (RLS). Rolul de administrator este protejat împotriva auto-escaladării.'}
             </p>
           </div>
+        </div>
+      )}
+
+      {activeTab === 'loyalty' && (
+        <div
+          id="profile-panel-loyalty"
+          role="tabpanel"
+          aria-labelledby="profile-tab-loyalty"
+        >
+          <LoyaltyCardsSection
+            cards={profile.loyaltyCards || []}
+            isAuthenticated={Boolean(user)}
+            accessToken={accessToken}
+            onSaveCards={async nextCards => {
+              const updated: UserProfile = {
+                ...profile,
+                useLoyaltyCards: nextCards.length > 0 ? true : profile.useLoyaltyCards,
+                loyaltyCards: nextCards
+              };
+              setProfile(updated);
+              if (onSaveLoyaltyCards) {
+                await onSaveLoyaltyCards(nextCards);
+              } else {
+                onUpdateProfile(updated);
+              }
+            }}
+          />
         </div>
       )}
 

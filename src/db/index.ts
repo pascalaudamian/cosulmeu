@@ -3492,13 +3492,20 @@ export class DatabaseService {
     const startTime = Date.now();
     let latencyMs = 0;
 
-    // Surse predefinite
-    const sources = INITIAL_CATALOG_SOURCES;
+    // Surse configurate (dinamic din stocare/DB, fără restricții hardcodate pe retaileri)
+    let sources = INITIAL_CATALOG_SOURCES;
+    try {
+      const { StorageService } = await import('../services/StorageService.ts');
+      const localSources = StorageService.getCatalogSources();
+      if (localSources && localSources.length > 0) {
+        sources = localSources;
+      }
+    } catch {}
     let configuredSourcesCount = sources.length;
     let activeSourcesCount = sources.filter(s => s.status === 'active').length;
-    let blockedSourcesCount = sources.filter(s => s.retailerId === 'profi' || s.retailerId === 'metro').length;
-    let configuredRetailersCount = 8;
-    let activeRetailersCount = 6; // Lidl, Kaufland, Carrefour, PENNY, Auchan, Mega Image
+    let blockedSourcesCount = sources.filter(s => s.status === 'disabled' || s.status === 'error').length;
+    let configuredRetailersCount = Math.max(8, new Set(sources.map(s => s.retailerId)).size);
+    let activeRetailersCount = Math.max(1, new Set(sources.filter(s => s.status === 'active').map(s => s.retailerId)).size);
 
     const fallbackNow = new Date().toISOString();
     const isIsolated = process.env.COSUL_MEU_ISOLATED_TEST === '1';
@@ -3615,7 +3622,10 @@ export class DatabaseService {
           (SELECT count(*) FROM promotions WHERE ends_at IS NULL OR ends_at >= CURRENT_DATE) AS active_promotions,
           (SELECT count(*) FROM catalog_sources) AS configured_sources,
           (SELECT count(*) FROM catalog_sources WHERE status = 'active') AS active_sources,
+          (SELECT count(*) FROM catalog_sources WHERE status IN ('disabled', 'error')) AS blocked_sources,
           (SELECT count(DISTINCT retailer_id) FROM catalog_sources) AS configured_retailers_count,
+          (SELECT count(DISTINCT retailer_id) FROM catalog_sources WHERE status = 'active') AS active_retailers_count,
+          (SELECT count(*) FROM stores) AS stores_count,
           (SELECT count(*) FROM catalog_documents) AS total_documents,
           (SELECT count(*) FROM catalog_documents WHERE download_status = 'downloaded') AS downloaded_documents,
           (SELECT count(*) FROM catalog_extracted_offers) AS total_extracted_offers,
@@ -3643,14 +3653,23 @@ export class DatabaseService {
       latencyMs = Date.now() - startTime;
       const counts = countsQuery.rows[0] || {};
 
-      if (counts.configured_sources) {
+      if (counts.configured_sources !== undefined && counts.configured_sources !== null) {
         configuredSourcesCount = parseInt(counts.configured_sources, 10);
       }
-      if (counts.active_sources) {
+      if (counts.active_sources !== undefined && counts.active_sources !== null) {
         activeSourcesCount = parseInt(counts.active_sources, 10);
       }
-      if (counts.configured_retailers_count) {
-        configuredRetailersCount = parseInt(counts.configured_retailers_count, 10);
+      if (counts.blocked_sources !== undefined && counts.blocked_sources !== null) {
+        blockedSourcesCount = parseInt(counts.blocked_sources, 10);
+      }
+      if (counts.configured_retailers_count || counts.stores_count) {
+        configuredRetailersCount = Math.max(
+          parseInt(counts.configured_retailers_count || '0', 10),
+          parseInt(counts.stores_count || '0', 10)
+        );
+      }
+      if (counts.active_retailers_count !== undefined && counts.active_retailers_count !== null) {
+        activeRetailersCount = parseInt(counts.active_retailers_count, 10);
       }
 
       const runsQuery = await pool.query(`
@@ -3728,7 +3747,7 @@ export class DatabaseService {
         statusMessage = `Au fost identificate ${processingErrors} erori de procesare ce necesită investigare.`;
       } else if (blockedSourcesCount > 0) {
         overallStatus = 'SISTEM PARȚIAL DISPONIBIL';
-        statusMessage = `${activeRetailersCount} din 8 retaileri sunt complet operaționali. Profi și Metro sunt marcate BLOCKED (protecții WAF/Bot).`;
+        statusMessage = `${activeRetailersCount} din ${configuredRetailersCount} retaileri au surse active. Există ${blockedSourcesCount} sursă(e) dezactivată(e) sau cu erori.`;
       }
 
       const activeAlerts: OperationalDashboardData['activeAlerts'] = [];
@@ -3756,8 +3775,8 @@ export class DatabaseService {
         activeAlerts.push({
           id: 'alt-blocked',
           severity: 'info',
-          title: 'Surse externe cu acces restricționat',
-          message: 'Profi (Cloudflare WAF 403) și METRO (Akamai Bot Sensor) sunt izolate conform eticii civice.',
+          title: `${blockedSourcesCount} surse dezactivate sau cu erori`,
+          message: 'Puteți reactiva sursele sau folosi importul direct din pagină web ori upload revistă din panoul Retaileri și surse.',
           targetTab: 'retailers',
           linkActionLabel: 'Vezi Retaileri & Surse'
         });
@@ -4379,12 +4398,57 @@ export class DatabaseService {
       return { deletedCount: 0, blockedCount: 0, blockedIds: [], partialModification: false, partialDeletions: [] };
     }
 
-    const client = supabaseClientOverride || supabase;
+    const client = supabaseClientOverride || getServerSupabaseClient();
     const partialDeletions: Array<{ table: string; targetIdsCount: number }> = [];
     const deletedProductIds = new Set<string>();
     let deletedCount = 0;
 
     try {
+      // Dacă RPC-ul tranzacțional atomic din migrarea 016 este disponibil (producție / staging Supabase),
+      // îl folosim prioritar pentru a elimina riscul TOCTOU și modificările parțiale.
+      if (typeof client?.rpc === 'function') {
+        const { data: rpcData, error: rpcError } = await client.rpc('safe_delete_products', {
+          p_product_ids: uniqueRequestedIds
+        });
+        if (!rpcError && rpcData && typeof rpcData === 'object') {
+          const dCount = Number((rpcData as any).deletedCount ?? 0);
+          const bIds: string[] = Array.isArray((rpcData as any).blockedIds)
+            ? (rpcData as any).blockedIds.map((x: unknown) => String(x))
+            : [];
+          if (dCount > 0) {
+            invalidateCatalogOptimizationCache();
+          }
+          const errMsg =
+            bIds.length > 0
+              ? `Ștergerea a fost blocată pentru ${bIds.length} produs(e) deoarece au observații istorice protejate în price_observations.`
+              : undefined;
+          return {
+            deletedCount: dCount,
+            blockedCount: bIds.length,
+            blockedIds: bIds,
+            partialModification: false,
+            partialDeletions: [],
+            ...(errMsg ? { error: errMsg } : {})
+          };
+        }
+        const rpcErrMsg = String(rpcError?.message || '');
+        const rpcCode = String((rpcError as any)?.code || '');
+        const isMissingRpc =
+          rpcCode === 'PGRST202' ||
+          rpcCode === '42883' ||
+          /could not find the function|does not exist/i.test(rpcErrMsg);
+        if (rpcError && !isMissingRpc) {
+          return {
+            deletedCount: 0,
+            blockedCount: uniqueRequestedIds.length,
+            blockedIds: uniqueRequestedIds,
+            partialModification: false,
+            partialDeletions: [],
+            error: `Ștergerea atomică prin safe_delete_products a eșuat fail-closed (${rpcErrMsg || 'eroare RPC'}).`
+          };
+        }
+      }
+
       const prodNodes: CanonicalProductNode[] = [];
       const PROD_PAGE_SIZE = 1000;
       let prodOffset = 0;

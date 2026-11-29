@@ -67,13 +67,21 @@ export async function runUserProfilesMigration() {
       CREATE OR REPLACE FUNCTION public.protect_profile_role()
       RETURNS trigger
       LANGUAGE plpgsql
-      SECURITY DEFINER
+      SECURITY INVOKER
       SET search_path = public
       AS $$
       DECLARE
+        v_jwt_role TEXT := COALESCE(
+          NULLIF(current_setting('request.jwt.claim.role', true), ''),
+          NULLIF(auth.jwt() ->> 'role', ''),
+          ''
+        );
         is_privileged boolean := (
-          current_user IN ('service_role', 'postgres', 'supabase_admin')
-          OR COALESCE(auth.jwt() ->> 'role', '') = 'service_role'
+          (
+            current_user IN ('service_role', 'postgres', 'supabase_admin')
+            AND v_jwt_role NOT IN ('anon', 'authenticated')
+          )
+          OR v_jwt_role = 'service_role'
         );
       BEGIN
         IF TG_OP = 'INSERT' THEN
@@ -82,13 +90,16 @@ export async function runUserProfilesMigration() {
           END IF;
         ELSIF TG_OP = 'UPDATE' THEN
           IF NEW.role IS DISTINCT FROM OLD.role AND NOT is_privileged THEN
-            NEW.role := OLD.role;
+            RAISE EXCEPTION 'Modificarea rolului de profil din client este strict interzisă.' USING ERRCODE = '42501';
           END IF;
         END IF;
         NEW.updated_at := NOW();
         RETURN NEW;
       END;
       $$;
+
+      REVOKE ALL ON FUNCTION public.protect_profile_role() FROM PUBLIC;
+      GRANT EXECUTE ON FUNCTION public.protect_profile_role() TO authenticated, service_role;
 
       DROP TRIGGER IF EXISTS trg_protect_profile_role ON public.profiles;
       CREATE TRIGGER trg_protect_profile_role
@@ -167,11 +178,13 @@ export async function runUserProfilesMigration() {
       DROP POLICY IF EXISTS profiles_select_policy ON public.profiles;
       CREATE POLICY profiles_select_policy ON public.profiles
         FOR SELECT
+        TO authenticated, service_role
         USING (auth.uid() = id OR auth.role() = 'service_role');
 
       DROP POLICY IF EXISTS profiles_insert_policy ON public.profiles;
       CREATE POLICY profiles_insert_policy ON public.profiles
         FOR INSERT
+        TO authenticated, service_role
         WITH CHECK (
           (auth.uid() = id AND COALESCE(role, 'user') = 'user')
           OR auth.role() = 'service_role'
@@ -180,13 +193,19 @@ export async function runUserProfilesMigration() {
       DROP POLICY IF EXISTS profiles_update_policy ON public.profiles;
       CREATE POLICY profiles_update_policy ON public.profiles
         FOR UPDATE
+        TO authenticated, service_role
         USING (auth.uid() = id OR auth.role() = 'service_role')
         WITH CHECK (auth.uid() = id OR auth.role() = 'service_role');
 
       DROP POLICY IF EXISTS profiles_delete_policy ON public.profiles;
       CREATE POLICY profiles_delete_policy ON public.profiles
         FOR DELETE
-        USING (auth.uid() = id OR auth.role() = 'service_role');
+        TO service_role
+        USING (true);
+
+      REVOKE ALL ON TABLE public.profiles FROM PUBLIC, anon, authenticated;
+      GRANT SELECT, INSERT, UPDATE ON TABLE public.profiles TO authenticated;
+      GRANT ALL ON TABLE public.profiles TO service_role;
     `);
 
     // 5. Bucket de stocare pentru avatare în storage.buckets & politici storage.objects

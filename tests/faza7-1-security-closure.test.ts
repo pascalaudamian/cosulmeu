@@ -417,16 +417,17 @@ describe('FAZA 7.1 — Security Closure Audit & SQL Migration Validation', () =>
   });
 
   // =========================================================================
-  // 2. Audit Static & Invariante Migrare SQL PROPOSED_016 (RLS 25 Tabele)
+  // 2. Audit Static & Invariante Migrare SQL 016 (RLS 25+ Tabele)
   // =========================================================================
-  describe('2. Audit SQL PROPOSED_016_faza7_1_security_closure.sql (RLS & Trigger Invariante)', () => {
+  describe('2. Audit SQL 016_faza7_1_security_closure.sql (RLS & Trigger Invariante)', () => {
     const migrationSql = fs.readFileSync(
-      path.join(process.cwd(), 'src/db/migrations/PROPOSED_016_faza7_1_security_closure.sql'),
+      path.join(process.cwd(), 'src/db/migrations/016_faza7_1_security_closure.sql'),
       'utf8'
     );
 
-    it('Trigger-ele handle_new_user_profile() și protect_profile_role() au SECURITY DEFINER, SET search_path = public și elimină escaladarea', () => {
+    it('Trigger-ele handle_new_user_profile() și protect_profile_role() au search_path = public, SECURITY INVOKER/DEFINER corect și elimină escaladarea', () => {
       assert.ok(migrationSql.includes('CREATE OR REPLACE FUNCTION public.protect_profile_role()'));
+      assert.ok(migrationSql.includes('SECURITY INVOKER'));
       assert.ok(migrationSql.includes('BEFORE INSERT OR UPDATE ON public.profiles'));
       assert.ok(migrationSql.includes('CREATE OR REPLACE FUNCTION public.handle_new_user_profile()'));
       assert.ok(migrationSql.includes('SET search_path = public'));
@@ -445,7 +446,7 @@ describe('FAZA 7.1 — Security Closure Audit & SQL Migration Validation', () =>
       for (const tbl of ALL_25_TARGET_TABLES) {
         assert.ok(
           migrationSql.includes(`'${tbl}'`) || migrationSql.includes(`public.${tbl}`),
-          `Tabela ${tbl} trebuie inclusă explicit în PROPOSED_016`
+          `Tabela ${tbl} trebuie inclusă explicit în 016`
         );
       }
       assert.ok(migrationSql.includes('ALTER VIEW public.retailers SET (security_invoker = true)'));

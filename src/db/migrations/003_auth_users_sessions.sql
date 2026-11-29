@@ -20,6 +20,6 @@ CREATE INDEX IF NOT EXISTS app_sessions_user_id_idx ON app_sessions(user_id);
 CREATE INDEX IF NOT EXISTS app_sessions_expires_at_idx ON app_sessions(expires_at);
 
 -- Store only a one-way hash of ADMIN_API_KEY. The raw key remains in server environment variables.
-INSERT INTO app_users (id, email, display_name, role, admin_api_key_hash)
-SELECT gen_random_uuid(), 'admin@cosulmeu.local', 'Administrator', 'admin', NULL
+INSERT INTO app_users (id, email, display_name, password_hash, role, admin_api_key_hash)
+SELECT gen_random_uuid(), 'admin@cosulmeu.local', 'Administrator', '!unusable_bootstrap_placeholder!', 'admin', NULL
 WHERE NOT EXISTS (SELECT 1 FROM app_users WHERE role = 'admin');

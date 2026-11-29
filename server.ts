@@ -23,8 +23,9 @@ import { CatalogDownloader } from './src/indexing/catalog/CatalogDownloader.ts';
 import { CatalogParserEngine } from './src/indexing/catalog/CatalogParserEngine.ts';
 import { CatalogSourceDiscovery } from './src/indexing/catalog/CatalogSourceDiscovery.ts';
 import { CatalogStagingManager } from './src/indexing/catalog/CatalogStagingManager.ts';
-import { CatalogSource, CatalogDocument } from './src/indexing/catalog/catalogTypes.ts';
-import { Product, ProductOffer, Receipt, Store, PriceAlert, PriceAlertType, PriceAlertRearmState, PriceAlertTriggerEvent, PriceDataQualityStatus, InAppPriceNotification, RetailerProductRecord } from './src/types.ts';
+import { CatalogSource, CatalogDocument, CatalogFormat } from './src/indexing/catalog/catalogTypes.ts';
+import { Product, ProductOffer, Receipt, Store, PriceAlert, PriceAlertType, PriceAlertRearmState, PriceAlertTriggerEvent, PriceDataQualityStatus, InAppPriceNotification, RetailerProductRecord, LoyaltyCard } from './src/types.ts';
+import { validateBarcodeInput } from './src/utils/barcodeGenerator.ts';
 import { createHash } from 'node:crypto';
 import { createSessionToken, hashSecret, verifySecret, parseSessionCookie, sessionCookie, clearSessionCookie, SESSION_TTL_SECONDS } from './src/auth.ts';
 import { validatePublicHttpUrl } from './src/utils/urlSecurity.ts';
@@ -39,7 +40,10 @@ import {
 } from './src/services/ReceiptParserEngine.ts';
 import {
   adminAuditLogCreateSchema,
+  adminCatalogDirectUploadSchema,
+  adminCatalogDirectUrlImportSchema,
   adminCatalogSourceStatusSchema,
+  adminCatalogSourceUpsertSchema,
   adminMatchCorrectionSchema,
   adminProductsBulkDeleteSchema,
   adminScheduleCreateSchema,
@@ -97,6 +101,8 @@ import {
   assistantQueryRequestSchema,
   barcodeSuggestionCreateSchema,
   budgetSettingsUpdateSchema,
+  loyaltyCardInputSchema,
+  loyaltyCardsPutSchema,
   sharedListActivityCreateSchema,
   sharedListInviteCreateSchema,
   sharedListMemberRoleUpdateSchema
@@ -160,7 +166,7 @@ app.disable('x-powered-by');
 
 const defaultJsonParser = express.json({ limit: '1mb' });
 const receiptJsonParser = express.json({ limit: '25mb' });
-const adminImportJsonParser = express.json({ limit: '6mb' });
+const adminImportJsonParser = express.json({ limit: '68mb' });
 
 app.use((req, res, next) => {
   if (req.path === '/api/scan-receipt' || req.path === '/api/receipts/save') {
@@ -168,6 +174,7 @@ app.use((req, res, next) => {
   }
   if (
     req.path === '/api/admin/validate-file' ||
+    req.path === '/api/admin/catalog-importer/upload' ||
     (req.path.startsWith('/api/admin/sources/') && req.path.endsWith('/import'))
   ) {
     return adminImportJsonParser(req, res, next);
@@ -4967,23 +4974,109 @@ app.get('/api/admin/sync-runs', requireAdminAuth, async (req, res) => {
   }
 });
 
-// Server-side Admin Import Endpoint (Executes import on server with DB or Demo persistence)
+// Server-side Admin Import Endpoint (Executes import on server with DB or Demo persistence for CSV/XML/HTML/PDF/API/JSON/Image)
 app.post('/api/admin/sources/:sourceId/import', requireAdminAuth, async (req, res) => {
   const startedAt = new Date().toISOString();
   try {
     const { sourceId } = req.params;
-    const { content, format = 'csv', storeId = 'lidl', dryRun = false } = req.body;
+    const {
+      content,
+      contentBase64,
+      format = 'csv',
+      storeId = 'lidl',
+      dryRun = false,
+      fileName,
+      mimeType,
+      title,
+      autoPublishValidated = false
+    } = req.body || {};
 
-    if (!content || typeof content !== 'string') {
-      return res.status(400).json({ error: 'Conținutul fișierului este obligatoriu.' });
+    const hasBase64 = typeof contentBase64 === 'string' && contentBase64.trim().length > 0;
+    const hasText = typeof content === 'string' && content.trim().length > 0;
+
+    if (!hasBase64 && !hasText) {
+      return res.status(400).json({ error: 'Conținutul fișierului (content sau contentBase64) este obligatoriu.' });
+    }
+
+    const normalizedFormat = String(format || 'csv').toLowerCase() as CatalogFormat | 'auto';
+    const isUnifiedCatalogFormat =
+      hasBase64 ||
+      ['html', 'pdf', 'api', 'json', 'xlsx', 'image', 'auto'].includes(normalizedFormat);
+
+    if (isUnifiedCatalogFormat) {
+      if (hasBase64 && contentBase64.length > 68_000_000) {
+        return res.status(413).json({ error: 'Fișierul depășește limita maximă permisă de 50MB.' });
+      }
+      if (!hasBase64 && typeof content === 'string' && content.length > 50 * 1024 * 1024) {
+        return res.status(413).json({ error: 'Conținutul depășește limita maximă permisă de 50MB.' });
+      }
+
+      if (dryRun) {
+        let previewBuf: Buffer;
+        if (hasBase64) {
+          const stripped = contentBase64.trim().replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+          if (!stripped || !/^[A-Za-z0-9+/]*={0,2}$/.test(stripped) || stripped.length % 4 !== 0) {
+            return res.status(400).json({ error: 'Conținutul base64 al fișierului este invalid.' });
+          }
+          previewBuf = Buffer.from(stripped, 'base64');
+        } else {
+          previewBuf = Buffer.from(content, 'utf-8');
+        }
+        const dryFormat: CatalogFormat = normalizedFormat === 'auto' ? 'html' : normalizedFormat;
+        const parseRes = await CatalogParserEngine.parseCatalog(previewBuf, dryFormat, storeId);
+        return res.json({
+          success: parseRes.offers.length > 0,
+          dryRun: true,
+          recordsProcessed: parseRes.offers.length,
+          recordsValid: parseRes.offers.length,
+          recordsImported: 0,
+          duplicatesFound: 0,
+          invalidRecords: 0,
+          errors: parseRes.error ? [parseRes.error] : [],
+          sampleOffers: parseRes.offers.slice(0, 5),
+          persisted: false,
+          persistenceMode: 'none (dry_run)',
+          summary: `Previzualizare parsare (${parseRes.format.toUpperCase()}): ${parseRes.offers.length} oferte detectate.`
+        });
+      }
+
+      const uploadRes = await CatalogStagingManager.executeImportFromUpload({
+        retailerId: storeId,
+        sourceId,
+        format: normalizedFormat,
+        fileName: fileName || `${storeId}-${sourceId}.${normalizedFormat === 'auto' ? 'dat' : normalizedFormat}`,
+        mimeType,
+        contentText: hasText ? content : undefined,
+        contentBase64: hasBase64 ? contentBase64 : undefined,
+        title,
+        autoPublishValidated: Boolean(autoPublishValidated)
+      });
+      invalidateCatalogOptimizationCache();
+
+      return res.json({
+        success: uploadRes.offers.length > 0 && uploadRes.run.status !== 'failed',
+        dryRun: false,
+        usedFormat: uploadRes.usedFormat,
+        recordsProcessed: uploadRes.run.totalRawExtracted,
+        recordsImported: uploadRes.offers.length,
+        autoMatchedCount: uploadRes.run.autoMatchedCount,
+        publishedCount: uploadRes.run.publishedCount,
+        documentId: uploadRes.document.id,
+        runId: uploadRes.run.id,
+        errors: uploadRes.run.errors,
+        sampleOffers: uploadRes.offers.slice(0, 10),
+        summary: uploadRes.error
+          ? uploadRes.error
+          : `Import finalizat (${uploadRes.usedFormat.toUpperCase()}): ${uploadRes.offers.length} oferte trimise în Staging Queue.`
+      });
     }
 
     if (content.length > MAX_ADMIN_PAYLOAD_BYTES) {
       return res.status(413).json({ error: 'Payload prea mare. Limita maximă permisă este de 5MB.' });
     }
 
-    // Parse raw records
-    const rawRecords = format === 'xml'
+    // Parse raw records (CSV / XML legacy FileImportAdapter flow)
+    const rawRecords = normalizedFormat === 'xml'
       ? FileImportAdapter.parseXML(content)
       : FileImportAdapter.parseCSV(content);
 
@@ -4993,12 +5086,12 @@ app.post('/api/admin/sources/:sourceId/import', requireAdminAuth, async (req, re
       });
     }
 
-  const adapter = new FileImportAdapter(sourceId, `Import ${sourceId}`, storeId);
-  const valResult = adapter.validateRecords(rawRecords);
-  const productsForMatching = isLiveDbMode()
-  ? await DatabaseService.getProducts()
-  : StorageService.getAllProducts();
-  const normResult = adapter.normalize(valResult.valid, storeId, productsForMatching);
+    const adapter = new FileImportAdapter(sourceId, `Import ${sourceId}`, storeId);
+    const valResult = adapter.validateRecords(rawRecords);
+    const productsForMatching = isLiveDbMode()
+      ? await DatabaseService.getProducts()
+      : StorageService.getAllProducts();
+    const normResult = adapter.normalize(valResult.valid, storeId, productsForMatching);
 
     // Prepare observations for valid matched offers (append-only timeline)
   const todayStr = new Date().toISOString().split('T')[0];
@@ -6699,7 +6792,7 @@ app.post('/api/admin/retailers', requireAdminAuth, async (req, res) => {
         catalogUrl: effectiveSourceUrl,
         format: isWebsiteFallbackOnly
           ? 'html'
-          : (['html', 'pdf', 'api'].includes(sourceFormat) ? sourceFormat : (format.toLowerCase().includes('pdf') ? 'pdf' : 'html')),
+          : (['html', 'pdf', 'api', 'json', 'csv', 'xml', 'xlsx'].includes(sourceFormat) ? sourceFormat : (format.toLowerCase().includes('pdf') ? 'pdf' : 'html')),
         status: defaultStatus === 'ACTIVE' ? 'active' : 'disabled',
         updateFrequencyDays: 7,
         authRequired: false,
@@ -6942,40 +7035,29 @@ app.get('/api/admin/catalog-importer/sources', requireAdminAuth, async (req, res
   }
 });
 
-// 3. Adăugare / editare sursă de catalog cu validare SSRF
+// 3. Adăugare / editare sursă de catalog cu validare Zod și SSRF (suportă html, pdf, api, json, csv, xml, xlsx, image)
 app.post('/api/admin/catalog-importer/sources', requireAdminAuth, async (req, res) => {
   try {
+    const parsed = adminCatalogSourceUpsertSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      const firstErr = parsed.error.issues[0]?.message || 'Date invalide pentru sursa de catalog.';
+      return res.status(400).json({ error: firstErr });
+    }
+
     const {
       id,
       retailerId,
       retailerName,
       name,
       catalogUrl,
-      format = 'html',
-      status = 'active',
-      updateFrequencyDays = 7,
-      authRequired = false,
+      format,
+      status,
+      updateFrequencyDays,
+      authRequired,
       legalStatusNotice
-    } = req.body;
+    } = parsed.data;
 
-    if (!retailerId || !catalogUrl || !name) {
-      return res.status(400).json({ error: 'Câmpurile retailerId, catalogUrl și name sunt obligatorii.' });
-    }
-
-    const additionalAllowedDomains: string[] = [];
-    const registeredStores = [
-      ...(await DatabaseService.getStores().catch(() => [] as Store[])),
-      ...StorageService.getStores()
-    ];
-    const targetStore = registeredStores.find(s => s.id === retailerId);
-    const storeUrl = targetStore?.officialUrl || targetStore?.websiteUrl;
-    if (storeUrl) {
-      try {
-        additionalAllowedDomains.push(new URL(storeUrl).hostname.replace(/^www\./, '').toLowerCase());
-      } catch {}
-    }
-
-    const safety = CatalogDownloader.validateUrlSafety(catalogUrl, additionalAllowedDomains);
+    const safety = CatalogDownloader.validatePublicUrlSafety(catalogUrl);
     if (!safety.safe) {
       return res.status(400).json({ error: `Adresă URL nesigură: ${safety.reason}` });
     }
@@ -6986,7 +7068,7 @@ app.post('/api/admin/catalog-importer/sources', requireAdminAuth, async (req, re
       retailerId,
       retailerName: retailerName || retailerId.toUpperCase(),
       name: name.trim(),
-      catalogUrl: catalogUrl.trim(),
+      catalogUrl: safety.normalizedUrl || catalogUrl.trim(),
       format,
       status,
       updateFrequencyDays: Number(updateFrequencyDays) || 7,
@@ -7331,6 +7413,7 @@ app.post('/api/admin/catalog-importer/run-active', requireAdminAuth, async (req,
       return res.status(400).json({ error: 'Lista surselor active selectate este invalidă.' });
     }
     const result = await CatalogStagingManager.runActiveImports(sourceIds);
+    invalidateCatalogOptimizationCache();
     res.json({
       success: true,
       message: `Rularea celor ${result.totalSourcesProcessed} surse active a fost finalizată: ${result.totalExtracted} oferte extrase, ${result.totalPublished} publicate.`,
@@ -7339,6 +7422,157 @@ app.post('/api/admin/catalog-importer/run-active', requireAdminAuth, async (req,
   } catch (err: any) {
     console.error('Eroare run-active:', err?.message);
     res.status(500).json({ error: 'Eroare internă la rularea surselor active.' });
+  }
+});
+
+// 7d. Upload direct revistă retailer (PDF, HTML, JSON/API, CSV, XML, XLSX sau imagine pagină catalog)
+app.post('/api/admin/catalog-importer/upload', requireAdminAuth, async (req, res) => {
+  try {
+    const parsed = adminCatalogDirectUploadSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      const firstErr = parsed.error.issues[0]?.message || 'Date invalide pentru încărcarea revistei.';
+      return res.status(400).json({ error: firstErr });
+    }
+
+    const idCheck = safeIdentifierSchema.safeParse(parsed.data.retailerId);
+    if (!idCheck.success) {
+      return res.status(400).json({ error: 'Identificator retailer invalid.' });
+    }
+
+    const result = await CatalogStagingManager.executeImportFromUpload({
+      retailerId: idCheck.data,
+      sourceId: parsed.data.sourceId,
+      fileName: parsed.data.fileName,
+      contentBase64: parsed.data.contentBase64,
+      contentText: parsed.data.contentText,
+      mimeType: parsed.data.mimeType,
+      format: parsed.data.format,
+      title: parsed.data.title,
+      validFrom: parsed.data.validFrom || undefined,
+      validUntil: parsed.data.validUntil || undefined,
+      autoPublishValidated: parsed.data.autoPublishValidated
+    });
+
+    invalidateCatalogOptimizationCache();
+
+    await DatabaseService.logAdminActivity({
+      userEmail: 'admin@cosulmeu.ro',
+      action: result.offers.length > 0 ? 'direct_magazine_upload_completed' : 'direct_magazine_upload_failed',
+      targetType: 'catalog_document',
+      targetId: result.document.id,
+      details: {
+        retailerId: idCheck.data,
+        fileName: parsed.data.fileName,
+        usedFormat: result.usedFormat,
+        totalExtracted: result.run.totalRawExtracted,
+        autoMatched: result.run.autoMatchedCount,
+        published: result.run.publishedCount,
+        error: result.error
+      },
+      ipAddress: getClientIp(req)
+    });
+
+    const ok = result.offers.length > 0 && result.run.status !== 'failed';
+    return res.json({
+      success: ok,
+      retailerId: idCheck.data,
+      usedFormat: result.usedFormat,
+      documentId: result.document.id,
+      runId: result.run.id,
+      totalExtracted: result.run.totalRawExtracted,
+      autoMatched: result.run.autoMatchedCount,
+      needsReview: result.run.needsReviewCount,
+      publishedCount: result.run.publishedCount,
+      sampleOffers: result.offers.slice(0, 10),
+      error: result.error,
+      message: ok
+        ? `Revistă procesată (${result.usedFormat.toUpperCase()}) pentru ${idCheck.data.toUpperCase()}: ${result.run.totalRawExtracted} oferte extrase în Staging Queue (${result.run.autoMatchedCount} potrivite, ${result.run.publishedCount} publicate).`
+        : (result.error || 'Nu au putut fi extrase oferte din fișierul încărcat.')
+    });
+  } catch (err: any) {
+    const msg = err?.message || 'Eroare la procesarea fișierului încărcat.';
+    if (/base64|gol|50MB|invalid/i.test(msg)) {
+      return res.status(400).json({ error: msg });
+    }
+    console.error('Eroare upload revistă:', msg);
+    return res.status(500).json({ error: 'Eroare internă la procesarea revistei încărcate.' });
+  }
+});
+
+// 7e. Import direct dintr-un URL public (pagină web retailer, PDF direct, endpoint API/JSON/CSV/XML)
+app.post('/api/admin/catalog-importer/import-url', requireAdminAuth, async (req, res) => {
+  try {
+    const parsed = adminCatalogDirectUrlImportSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      const firstErr = parsed.error.issues[0]?.message || 'Date invalide pentru importul din URL.';
+      return res.status(400).json({ error: firstErr });
+    }
+
+    const idCheck = safeIdentifierSchema.safeParse(parsed.data.retailerId);
+    if (!idCheck.success) {
+      return res.status(400).json({ error: 'Identificator retailer invalid.' });
+    }
+
+    const safety = CatalogDownloader.validatePublicUrlSafety(parsed.data.url);
+    if (!safety.safe) {
+      return res.status(400).json({ error: `Adresă URL respinsă de protecția SSRF: ${safety.reason}` });
+    }
+
+    const result = await CatalogStagingManager.executeImportFromUrl({
+      url: parsed.data.url,
+      retailerId: idCheck.data,
+      format: parsed.data.format,
+      title: parsed.data.title,
+      validFrom: parsed.data.validFrom || undefined,
+      validUntil: parsed.data.validUntil || undefined,
+      followLinks: parsed.data.followLinks,
+      autoPublishValidated: parsed.data.autoPublishValidated
+    });
+
+    invalidateCatalogOptimizationCache();
+
+    await DatabaseService.logAdminActivity({
+      userEmail: 'admin@cosulmeu.ro',
+      action: result.offers.length > 0 ? 'direct_url_import_completed' : 'direct_url_import_failed',
+      targetType: 'catalog_document',
+      targetId: result.document.id,
+      details: {
+        retailerId: idCheck.data,
+        url: parsed.data.url,
+        resolvedUrl: result.resolvedUrl,
+        usedFormat: result.usedFormat,
+        totalExtracted: result.run.totalRawExtracted,
+        published: result.run.publishedCount,
+        error: result.error
+      },
+      ipAddress: getClientIp(req)
+    });
+
+    const ok = result.offers.length > 0 && result.run.status !== 'failed';
+    return res.json({
+      success: ok,
+      retailerId: idCheck.data,
+      resolvedUrl: result.resolvedUrl,
+      usedFormat: result.usedFormat,
+      documentId: result.document.id,
+      runId: result.run.id,
+      totalExtracted: result.run.totalRawExtracted,
+      autoMatched: result.run.autoMatchedCount,
+      needsReview: result.run.needsReviewCount,
+      publishedCount: result.run.publishedCount,
+      sampleOffers: result.offers.slice(0, 10),
+      error: result.error,
+      message: ok
+        ? `Import URL finalizat (${result.usedFormat.toUpperCase()}) de la ${result.resolvedUrl}: ${result.run.totalRawExtracted} oferte extrase (${result.run.publishedCount} publicate).`
+        : (result.error || `Nu au putut fi extrase oferte de la adresa ${parsed.data.url}.`)
+    });
+  } catch (err: any) {
+    const msg = err?.message || 'Eroare la importul din URL.';
+    if (/SSRF|URL|invalid/i.test(msg)) {
+      return res.status(400).json({ error: msg });
+    }
+    console.error('Eroare import-url:', msg);
+    return res.status(500).json({ error: 'Eroare internă la importul direct din URL.' });
   }
 });
 
@@ -8440,11 +8674,15 @@ app.post('/api/admin/sources/:id/toggle', requireAdminAuth, async (req, res) => 
   }
 });
 
-// 13.5 Rulare sigură import pentru un singur retailer cu Advisory Lock
+// 13.5 Rulare sigură import pentru un singur retailer (fără restricții artificiale)
 app.post('/api/admin/import/run-retailer/:retailerId', requireAdminAuth, async (req, res) => {
   try {
-    const { retailerId } = req.params;
-    const { userEmail } = req.body;
+    const idCheck = safeIdentifierSchema.safeParse(req.params.retailerId);
+    if (!idCheck.success) {
+      return res.status(400).json({ error: 'Identificator retailer invalid.' });
+    }
+    const retailerId = idCheck.data;
+    const { userEmail } = req.body || {};
 
     await DatabaseService.logAdminActivity({
       userEmail: userEmail || 'admin@cosulmeu.ro',
@@ -8452,10 +8690,10 @@ app.post('/api/admin/import/run-retailer/:retailerId', requireAdminAuth, async (
       targetType: 'retailer',
       targetId: retailerId,
       details: { retailerId, timestamp: new Date().toISOString() },
-      ipAddress: (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress
+      ipAddress: getClientIp(req)
     });
 
-    const result = await CatalogStagingManager.runPilotImportForRetailer(retailerId);
+    const result = await CatalogStagingManager.runPilotImportForRetailer(retailerId, undefined, { force: true });
     invalidateCatalogOptimizationCache();
 
     await DatabaseService.logAdminActivity({
@@ -8473,7 +8711,7 @@ app.post('/api/admin/import/run-retailer/:retailerId', requireAdminAuth, async (
         documentUrl: result.documentUrl,
         error: result.error
       },
-      ipAddress: (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress
+      ipAddress: getClientIp(req)
     });
 
     const entityLabel = result.sampleOffers.length === 0 && result.totalExtracted > 0 ? 'produse' : 'oferte';
@@ -8487,6 +8725,59 @@ app.post('/api/admin/import/run-retailer/:retailerId', requireAdminAuth, async (
   } catch (err: any) {
     console.error('Eroare import retailer:', err?.message);
     res.status(500).json({ error: 'Eroare internă la rularea importului pentru retailer.' });
+  }
+});
+
+// 13.5b Import direct din paginile web ale retailerului (site oficial + subpagini promoționale)
+app.post('/api/admin/import/run-webpage/:retailerId', requireAdminAuth, async (req, res) => {
+  try {
+    const idCheck = safeIdentifierSchema.safeParse(req.params.retailerId);
+    if (!idCheck.success) {
+      return res.status(400).json({ error: 'Identificator retailer invalid.' });
+    }
+    const retailerId = idCheck.data;
+    const customUrl = typeof req.body?.customUrl === 'string' && req.body.customUrl.trim() ? req.body.customUrl.trim() : undefined;
+    const autoPublishValidated = req.body?.autoPublish !== undefined ? Boolean(req.body.autoPublish) : true;
+    const userEmail = typeof req.body?.userEmail === 'string' ? req.body.userEmail : 'admin@cosulmeu.ro';
+
+    if (customUrl) {
+      const safety = CatalogDownloader.validatePublicUrlSafety(customUrl);
+      if (!safety.safe) {
+        return res.status(400).json({ error: `Adresă pagină web respinsă de protecția SSRF: ${safety.reason}` });
+      }
+    }
+
+    const result = await CatalogStagingManager.runDirectWebImportForRetailer(retailerId, {
+      customUrl,
+      autoPublishValidated
+    });
+    invalidateCatalogOptimizationCache();
+
+    await DatabaseService.logAdminActivity({
+      userEmail,
+      action: result.success ? 'direct_webpage_import_completed' : 'direct_webpage_import_failed',
+      targetType: 'retailer',
+      targetId: retailerId,
+      details: {
+        retailerId,
+        customUrl,
+        documentUrl: result.documentUrl,
+        totalExtracted: result.totalExtracted,
+        autoMatched: result.autoMatched,
+        published: result.published,
+        error: result.error
+      },
+      ipAddress: getClientIp(req)
+    });
+
+    const message = result.success
+      ? `Import direct din pagina web ${result.documentUrl || retailerId.toUpperCase()}: ${result.totalExtracted} oferte extrase, ${result.autoMatched} potrivite, ${result.published} publicate.`
+      : (result.error || `Importul din pagina web a ${retailerId.toUpperCase()} nu a identificat oferte.`);
+
+    res.json({ success: result.success, result, message });
+  } catch (err: any) {
+    console.error('Eroare import pagină web retailer:', err?.message);
+    res.status(500).json({ error: 'Eroare internă la importul din pagina web a retailerului.' });
   }
 });
 
@@ -8864,6 +9155,269 @@ app.patch('/api/budget/settings', publicComputeLimiter, async (req, res) => {
     return res.json({ success: true, settings: nextSettings });
   } catch {
     return res.status(500).json({ success: false, error: 'Eroare la actualizarea bugetului personal.' });
+  }
+});
+
+// 1.6 User Loyalty Cards Wallet Endpoints (RLS-protected on profiles.preferences.loyaltyCards)
+function normalizeLoyaltyCardsArray(raw: unknown): LoyaltyCard[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is Record<string, any> => Boolean(item && typeof item === 'object'))
+    .map(item => ({
+      id: String(item.id || ''),
+      retailerId: String(item.retailerId || 'other'),
+      retailerName: String(item.retailerName || 'Supermarket'),
+      cardName: String(item.cardName || 'Card Fidelitate'),
+      barcodeValue: String(item.barcodeValue || ''),
+      barcodeFormat: (['EAN13', 'EAN8', 'CODE128', 'ITF'].includes(String(item.barcodeFormat))
+        ? String(item.barcodeFormat)
+        : 'CODE128') as LoyaltyCard['barcodeFormat'],
+      notes: item.notes ? String(item.notes) : undefined,
+      createdAt: String(item.createdAt || new Date().toISOString()),
+      updatedAt: String(item.updatedAt || new Date().toISOString())
+    }))
+    .filter(c => Boolean(c.id && c.barcodeValue))
+    .slice(0, 30);
+}
+
+app.get('/api/user/loyalty-cards', publicComputeLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const auth = await getAuthenticatedSupabaseUser(req);
+    if (!auth) {
+      return res.status(401).json({ success: false, error: 'Autentificare necesară pentru accesarea cardurilor de fidelitate.' });
+    }
+
+    const { data: profileRow, error } = await auth.userClient
+      .from('profiles')
+      .select('preferences')
+      .eq('id', auth.user.id)
+      .maybeSingle();
+
+    if (error) {
+      return res.status(500).json({ success: false, error: 'Nu am putut prelua cardurile de fidelitate.' });
+    }
+
+    const prefs = profileRow?.preferences && typeof profileRow.preferences === 'object' ? profileRow.preferences : {};
+    const cards = normalizeLoyaltyCardsArray((prefs as Record<string, unknown>).loyaltyCards);
+    return res.json({ success: true, cards });
+  } catch {
+    return res.status(500).json({ success: false, error: 'Eroare la citirea cardurilor de fidelitate.' });
+  }
+});
+
+app.post('/api/user/loyalty-cards', publicComputeLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const auth = await getAuthenticatedSupabaseUser(req);
+    if (!auth) {
+      return res.status(401).json({ success: false, error: 'Autentificare necesară pentru salvarea cardului.' });
+    }
+
+    const parsed = loyaltyCardInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        success: false,
+        error: parsed.error.issues[0]?.message || 'Date invalide pentru cardul de fidelitate.'
+      });
+    }
+
+    const input = parsed.data;
+    const barcodeCheck = validateBarcodeInput(input.barcodeValue, input.barcodeFormat);
+    if (!barcodeCheck.valid) {
+      return res.status(400).json({ success: false, error: barcodeCheck.error || 'Cod de bare invalid.' });
+    }
+
+    const { data: profileRow, error: readErr } = await auth.userClient
+      .from('profiles')
+      .select('preferences')
+      .eq('id', auth.user.id)
+      .maybeSingle();
+
+    if (readErr) {
+      return res.status(500).json({ success: false, error: 'Nu am putut citi profilul curent.' });
+    }
+
+    const currentPrefs = profileRow?.preferences && typeof profileRow.preferences === 'object'
+      ? (profileRow.preferences as Record<string, unknown>)
+      : {};
+    const existingCards = normalizeLoyaltyCardsArray(currentPrefs.loyaltyCards);
+    const now = new Date().toISOString();
+    const targetId = input.id || `lc-${crypto.randomUUID()}`;
+    const existing = existingCards.find(c => c.id === targetId);
+
+    if (!existing && existingCards.length >= 30) {
+      return res.status(400).json({
+        success: false,
+        error: 'Ai atins limita maximă de 30 de carduri de fidelitate salvate.'
+      });
+    }
+
+    const nextCard: LoyaltyCard = {
+      id: targetId,
+      retailerId: input.retailerId.toLowerCase(),
+      retailerName: input.retailerName,
+      cardName: input.cardName,
+      barcodeValue: barcodeCheck.normalizedValue,
+      barcodeFormat: barcodeCheck.resolvedFormat,
+      notes: input.notes || undefined,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now
+    };
+
+    const nextCards = existing
+      ? existingCards.map(c => (c.id === targetId ? nextCard : c))
+      : [nextCard, ...existingCards];
+
+    const { error: saveErr } = await auth.userClient
+      .from('profiles')
+      .upsert(
+        {
+          id: auth.user.id,
+          preferences: {
+            ...currentPrefs,
+            useLoyaltyCards: true,
+            loyaltyCards: nextCards
+          },
+          updated_at: now
+        },
+        { onConflict: 'id' }
+      );
+
+    if (saveErr) {
+      return res.status(500).json({ success: false, error: 'Nu am putut salva cardul de fidelitate în profil.' });
+    }
+
+    return res.json({ success: true, card: nextCard, cards: nextCards });
+  } catch {
+    return res.status(500).json({ success: false, error: 'Eroare internă la salvarea cardului de fidelitate.' });
+  }
+});
+
+app.put('/api/user/loyalty-cards', publicComputeLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const auth = await getAuthenticatedSupabaseUser(req);
+    if (!auth) {
+      return res.status(401).json({ success: false, error: 'Autentificare necesară pentru sincronizarea cardurilor.' });
+    }
+
+    const parsed = loyaltyCardsPutSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        success: false,
+        error: parsed.error.issues[0]?.message || 'Lista de carduri este invalidă.'
+      });
+    }
+
+    const { data: profileRow, error: readErr } = await auth.userClient
+      .from('profiles')
+      .select('preferences')
+      .eq('id', auth.user.id)
+      .maybeSingle();
+
+    if (readErr) {
+      return res.status(500).json({ success: false, error: 'Nu am putut citi profilul curent.' });
+    }
+
+    const currentPrefs = profileRow?.preferences && typeof profileRow.preferences === 'object'
+      ? (profileRow.preferences as Record<string, unknown>)
+      : {};
+    const existingById = new Map(normalizeLoyaltyCardsArray(currentPrefs.loyaltyCards).map(c => [c.id, c]));
+    const now = new Date().toISOString();
+
+    const nextCards: LoyaltyCard[] = parsed.data.cards.map(item => {
+      const check = validateBarcodeInput(item.barcodeValue, item.barcodeFormat);
+      const id = item.id || `lc-${crypto.randomUUID()}`;
+      const prev = existingById.get(id);
+      return {
+        id,
+        retailerId: item.retailerId.toLowerCase(),
+        retailerName: item.retailerName,
+        cardName: item.cardName,
+        barcodeValue: check.normalizedValue,
+        barcodeFormat: check.resolvedFormat,
+        notes: item.notes || undefined,
+        createdAt: prev?.createdAt || now,
+        updatedAt: now
+      };
+    });
+
+    const { error: saveErr } = await auth.userClient
+      .from('profiles')
+      .upsert(
+        {
+          id: auth.user.id,
+          preferences: {
+            ...currentPrefs,
+            useLoyaltyCards: nextCards.length > 0 ? true : currentPrefs.useLoyaltyCards,
+            loyaltyCards: nextCards
+          },
+          updated_at: now
+        },
+        { onConflict: 'id' }
+      );
+
+    if (saveErr) {
+      return res.status(500).json({ success: false, error: 'Nu am putut actualiza cardurile de fidelitate.' });
+    }
+
+    return res.json({ success: true, cards: nextCards });
+  } catch {
+    return res.status(500).json({ success: false, error: 'Eroare internă la sincronizarea cardurilor.' });
+  }
+});
+
+app.delete('/api/user/loyalty-cards/:cardId', publicComputeLimiter, async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    const auth = await getAuthenticatedSupabaseUser(req);
+    if (!auth) {
+      return res.status(401).json({ success: false, error: 'Autentificare necesară pentru ștergerea cardului.' });
+    }
+
+    const parsedId = safeIdentifierSchema.safeParse(req.params.cardId);
+    if (!parsedId.success) {
+      return res.status(400).json({ success: false, error: 'ID-ul cardului este invalid.' });
+    }
+
+    const { data: profileRow, error: readErr } = await auth.userClient
+      .from('profiles')
+      .select('preferences')
+      .eq('id', auth.user.id)
+      .maybeSingle();
+
+    if (readErr) {
+      return res.status(500).json({ success: false, error: 'Nu am putut citi profilul curent.' });
+    }
+
+    const currentPrefs = profileRow?.preferences && typeof profileRow.preferences === 'object'
+      ? (profileRow.preferences as Record<string, unknown>)
+      : {};
+    const existingCards = normalizeLoyaltyCardsArray(currentPrefs.loyaltyCards);
+    const nextCards = existingCards.filter(c => c.id !== parsedId.data);
+
+    const { error: saveErr } = await auth.userClient
+      .from('profiles')
+      .upsert(
+        {
+          id: auth.user.id,
+          preferences: {
+            ...currentPrefs,
+            loyaltyCards: nextCards
+          },
+          updated_at: new Date().toISOString()
+        },
+        { onConflict: 'id' }
+      );
+
+    if (saveErr) {
+      return res.status(500).json({ success: false, error: 'Nu am putut șterge cardul de fidelitate.' });
+    }
+
+    return res.json({ success: true, cards: nextCards });
+  } catch {
+    return res.status(500).json({ success: false, error: 'Eroare internă la ștergerea cardului de fidelitate.' });
   }
 });
 

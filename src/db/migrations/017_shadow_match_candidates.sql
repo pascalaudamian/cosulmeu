@@ -1,8 +1,7 @@
 -- =========================================================================
--- PROPOSED ONLY — NOT EXECUTED IN PRODUCTION (FAZA 1B: SHADOW MATCHING)
--- Nu rula automat acest fișier; este o propunere aditivă, reversibilă,
--- pentru stocarea completă a dovezilor și deciziilor Shadow Matching în
--- tabelul existent `product_match_candidates` fără a crea o arhitectură paralelă.
+-- MIGRARE 017: SHADOW MATCHING CANDIDATES (FAZA 1B)
+-- Extindere aditivă, reversibilă a tabelului `product_match_candidates`
+-- pentru stocarea completă a dovezilor și deciziilor Shadow Matching.
 -- =========================================================================
 
 ALTER TABLE product_match_candidates

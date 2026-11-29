@@ -658,6 +658,20 @@ export interface GdprDataExportPayload {
   gdprRequests: GdprRequestRecord[];
 }
 
+export type LoyaltyBarcodeFormat = 'EAN13' | 'EAN8' | 'CODE128' | 'ITF';
+
+export interface LoyaltyCard {
+  id: string;
+  retailerId: string;
+  retailerName: string;
+  cardName: string;
+  barcodeValue: string;
+  barcodeFormat: LoyaltyBarcodeFormat;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface UserProfile {
   id?: string;
   name: string;
@@ -690,6 +704,7 @@ export interface UserProfile {
   restrictionUpdatedAt?: string;
   defaultTransportCostEstimate: number;
   useLoyaltyCards: boolean; // whether user has supermarket loyalty cards
+  loyaltyCards?: LoyaltyCard[];
   createdAt?: string;
   created_at?: string;
 }

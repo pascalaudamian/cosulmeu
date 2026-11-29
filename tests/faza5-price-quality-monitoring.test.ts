@@ -728,10 +728,10 @@ async function runTests() {
     {
       name: '25–29. Securitate HTTP RBAC (401/403), Validare Zod (400), Rate Limit (429), End-to-End API & Propunere SQL 015',
       fn: async () => {
-        // Verificare SQL PROPOSED_015 (neexecutată, aditivă, RLS strict admin, fără modificări pe price_observations)
+        // Verificare SQL 015 (versionată, aditivă, RLS strict admin, fără modificări pe price_observations)
         const sql015Path = path.resolve(
           process.cwd(),
-          'src/db/migrations/PROPOSED_015_faza5_price_quality_monitoring.sql'
+          'src/db/migrations/015_faza5_price_quality_monitoring.sql'
         );
         const sql015 = fs.readFileSync(sql015Path, 'utf8');
         const sql015NoComments = sql015.replace(/^--.*$/gm, '');
@@ -741,16 +741,18 @@ async function runTests() {
         assert.doesNotMatch(sql015NoComments, /\bDROP\s+TABLE\b|\bTRUNCATE\b|price_observations/i);
 
         // Pregătim date curate în StorageService
+        const liveNowIso = new Date().toISOString();
+        const liveToday = liveNowIso.slice(0, 10);
         PriceQualityMonitoringService.resetMemoryState();
         for (const p of BASE_PRODUCTS) StorageService.addCustomProduct(p);
         StorageService.saveProductOffers([
-          makeOffer({ id: 'http-o-ok', productId: 'f5-lapte', price: 7.4 }),
+          makeOffer({ id: 'http-o-ok', productId: 'f5-lapte', price: 7.4, observationDate: liveToday, lastChecked: liveNowIso, lastVerifiedAt: liveNowIso }),
           makeOffer({ id: 'http-o-exp', productId: 'f5-lapte', storeId: 'kaufland', validUntil: D_5D_AGO, verificationStatus: 'verified', price: 6.5 }),
           makeOffer({ id: 'http-o-zero', productId: 'f5-lapte', storeId: 'carrefour', price: 0 })
         ]);
         StorageService.addPriceObservations([
-          makeObs({ id: 'http-obs-1', productId: 'f5-lapte', price: 7.4, date: TODAY }),
-          makeObs({ id: 'http-obs-demo', productId: 'f5-lapte', price: 7.5, date: TODAY, source: 'demo' })
+          makeObs({ id: 'http-obs-1', productId: 'f5-lapte', price: 7.4, date: liveToday }),
+          makeObs({ id: 'http-obs-demo', productId: 'f5-lapte', price: 7.5, date: liveToday, source: 'demo' })
         ]);
 
         const { app } = await import('../server.ts');

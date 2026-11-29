@@ -798,8 +798,8 @@ async function runTests() {
     {
       name: '21, 23, 24, 25, 26 & 1/13/19 HTTP End-to-End: API /api/alerts* (401, 403 izolare, CRUD, 400 alias invalid, 500 DB error, concurență Promise.all)',
       fn: async () => {
-        // Verificare SQL migrare propusă 014
-        const sql014Path = path.resolve(process.cwd(), 'src/db/migrations/PROPOSED_014_faza4_price_alerts.sql');
+        // Verificare SQL migrare versionată 014
+        const sql014Path = path.resolve(process.cwd(), 'src/db/migrations/014_faza4_price_alerts.sql');
         const sql014 = fs.readFileSync(sql014Path, 'utf8');
         const sql014NoComments = sql014.replace(/^--.*$/gm, '');
         assert.match(sql014NoComments, /ALTER TABLE public\.price_alert_events ENABLE ROW LEVEL SECURITY/i);
@@ -808,12 +808,22 @@ async function runTests() {
 
         // Pregătim catalog izolat curat în StorageService (folosit de server.ts când COSUL_MEU_ISOLATED_TEST=1)
         const prevOffers = StorageService.getProductOffers();
+        const liveNowIso = new Date().toISOString();
+        const liveToday = liveNowIso.slice(0, 10);
 
         for (const p of PRODUCTS) {
           StorageService.addCustomProduct(p);
         }
         StorageService.saveProductOffers([
-          makeOffer({ id: 'http-o-1', productId: 'f4-lapte-root', storeId: 'lidl', price: 6.1 })
+          makeOffer({
+            id: 'http-o-1',
+            productId: 'f4-lapte-root',
+            storeId: 'lidl',
+            price: 6.1,
+            observationDate: liveToday,
+            lastChecked: liveNowIso,
+            lastVerifiedAt: liveNowIso
+          })
         ]);
 
         const userAId = '00000000-0000-4000-8000-00000000aaa1';

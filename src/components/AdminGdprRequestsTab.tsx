@@ -81,7 +81,7 @@ export const AdminGdprRequestsTab: React.FC<AdminGdprRequestsTabProps> = ({ fetc
             <span>Administrare Solicitări GDPR</span>
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Vizualizare și soluționare cereri GDPR depuse de utilizatori (necesită SUPABASE_SERVICE_ROLE_KEY configurat exclusiv pe server).
+            Vizualizare și soluționare cereri GDPR depuse de utilizatori (necesită cheie administrativă configurată exclusiv pe server).
           </p>
         </div>
         <button

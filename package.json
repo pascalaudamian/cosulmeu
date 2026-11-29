@@ -14,7 +14,10 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test:node": "NODE_ENV=test tsx --test tests/faza8-v1-e2e-validation.test.ts tests/faza7-security-hardening.test.ts tests/faza7-1-security-closure.test.ts tests/faza10-predeployment.test.ts tests/price-quantity-separation.test.ts tests/gdpr-cookie-consent.test.ts tests/legal-routes.test.ts",
+    "db:migrate": "tsx scripts/db-migrate.ts apply",
+    "db:migrate:status": "tsx scripts/db-migrate.ts status",
+    "db:migrate:verify": "tsx scripts/db-migrate.ts verify",
+    "test:node": "NODE_ENV=test tsx --test tests/faza8-v1-e2e-validation.test.ts tests/faza7-security-hardening.test.ts tests/faza7-1-security-closure.test.ts tests/faza10-predeployment.test.ts tests/faza11-migrations-and-activation.test.ts tests/price-quantity-separation.test.ts tests/gdpr-cookie-consent.test.ts tests/legal-routes.test.ts tests/catalog-import-modes.test.ts tests/loyalty-cards.test.ts",
     "test:v1": "NODE_ENV=test tsx tests/faza0-canonical-integrity.test.ts && tsx tests/faza1a-normalization-audit.test.ts && tsx tests/faza1b-shadow-matching.test.ts && tsx tests/faza2-human-review.test.ts && tsx tests/faza21-single-store-optimizer.test.ts && tsx tests/faza22-multi-store-optimizer.test.ts && tsx tests/faza31-price-history.test.ts && tsx tests/faza32-price-quality.test.ts && tsx tests/faza4-price-alerts.test.ts && tsx tests/faza5-price-quality-monitoring.test.ts && tsx tests/faza6-ux-ui-design-system.test.ts && tsx tests/v1-roadmap.test.ts && tsx tests/security.test.ts && tsx tests/basket-optimizer-complete.test.ts && tsx tests/price-comparator-audit.test.ts && tsx tests/price-history-alerts.test.ts",
     "test:live-pg": "node -e \"if (!process.env.DATABASE_URL && !process.env.SUPABASE_DB_URL) { console.log('[SKIP LIVE PG] DATABASE_URL/SUPABASE_DB_URL nu este configurat; testele live PostgreSQL sunt raportate separat și nu se execută fără staging DB.'); process.exit(0); }\" && ( [ -z \"$DATABASE_URL\" ] && [ -z \"$SUPABASE_DB_URL\" ] || (NODE_ENV=test tsx --test tests/faza7-1-security-closure.test.ts && tsx tests/database.test.ts) )",
     "test": "bun run test:node && bun run test:v1"

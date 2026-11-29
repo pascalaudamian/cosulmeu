@@ -1,6 +1,5 @@
 -- =========================================================================
--- PROPOSED MIGRATION 015: FAZA 5 — Price Quality Monitoring & Investigations
--- STATUS: PROPUNERE NEEXECUTATĂ (Așteaptă aprobarea explicită a utilizatorului)
+-- MIGRARE 015: FAZA 5 — Price Quality Monitoring & Investigations
 -- =========================================================================
 -- Scop:
 --   1. Persistența istoricului rulărilor de monitorizare a calității datelor de preț
@@ -8,13 +7,12 @@
 --      pe cele 6 statusuri oficiale PriceQualityClassifier.
 --   2. Persistența deciziilor și notelor administrative de investigare a anomaliilor
 --      (`price_quality_anomaly_investigations`), complet separat și non-distructiv
---      față de `price_observations`, `product_offers`, `promotions` și `products`.
+--      față de tabelele catalogului și istoricul imutabil `price_observations`.
 --
 -- Impact asupra datelor existente:
 --   - ZERO modificări pe `price_observations`, `product_offers`, `promotions`, `products`.
 --   - Nu atinge trigger-ul de imutabilitate `trg_protect_price_observations`.
---   - Nu modifică schema alertelor din FAZA 4 (PROPOSED_014).
---   - Aditiv pur: creează doar două tabele noi cu politici RLS stricte pentru admin.
+--   - Aditiv pur: creează doar două tabele noi cu politici RLS stricte pentru admin și service_role.
 -- =========================================================================
 
 CREATE TABLE IF NOT EXISTS public.price_quality_monitoring_runs (
@@ -47,48 +45,57 @@ CREATE TABLE IF NOT EXISTS public.price_quality_monitoring_runs (
 CREATE INDEX IF NOT EXISTS idx_pq_monitoring_runs_run_at
   ON public.price_quality_monitoring_runs (run_at DESC);
 
+CREATE INDEX IF NOT EXISTS idx_pq_monitoring_runs_type_date
+  ON public.price_quality_monitoring_runs (trigger_type, run_at DESC);
+
 ALTER TABLE public.price_quality_monitoring_runs ENABLE ROW LEVEL SECURITY;
 
 DO $$
+DECLARE
+  pol RECORD;
 BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_policies
-    WHERE schemaname = 'public'
-      AND tablename = 'price_quality_monitoring_runs'
-      AND policyname = 'Admins can select monitoring runs'
-  ) THEN
-    CREATE POLICY "Admins can select monitoring runs"
-      ON public.price_quality_monitoring_runs
-      FOR SELECT
-      TO authenticated
-      USING (
-        EXISTS (
-          SELECT 1 FROM public.profiles
-          WHERE profiles.id = auth.uid()
-            AND profiles.role = 'admin'
-        )
-      );
-  END IF;
-
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_policies
-    WHERE schemaname = 'public'
-      AND tablename = 'price_quality_monitoring_runs'
-      AND policyname = 'Admins can insert monitoring runs'
-  ) THEN
-    CREATE POLICY "Admins can insert monitoring runs"
-      ON public.price_quality_monitoring_runs
-      FOR INSERT
-      TO authenticated
-      WITH CHECK (
-        EXISTS (
-          SELECT 1 FROM public.profiles
-          WHERE profiles.id = auth.uid()
-            AND profiles.role = 'admin'
-        )
-      );
-  END IF;
+  FOR pol IN
+    SELECT policyname FROM pg_policies
+    WHERE schemaname = 'public' AND tablename = 'price_quality_monitoring_runs'
+  LOOP
+    EXECUTE format('DROP POLICY IF EXISTS %I ON public.price_quality_monitoring_runs', pol.policyname);
+  END LOOP;
 END $$;
+
+CREATE POLICY "Admins can select monitoring runs"
+  ON public.price_quality_monitoring_runs
+  FOR SELECT
+  TO authenticated
+  USING (
+    EXISTS (
+      SELECT 1 FROM public.profiles
+      WHERE profiles.id = auth.uid()
+        AND profiles.role = 'admin'
+    )
+  );
+
+CREATE POLICY "Admins can insert monitoring runs"
+  ON public.price_quality_monitoring_runs
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    EXISTS (
+      SELECT 1 FROM public.profiles
+      WHERE profiles.id = auth.uid()
+        AND profiles.role = 'admin'
+    )
+  );
+
+CREATE POLICY "Service role full access monitoring runs"
+  ON public.price_quality_monitoring_runs
+  FOR ALL
+  TO service_role
+  USING (true)
+  WITH CHECK (true);
+
+REVOKE ALL ON TABLE public.price_quality_monitoring_runs FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT ON TABLE public.price_quality_monitoring_runs TO authenticated;
+GRANT ALL ON TABLE public.price_quality_monitoring_runs TO service_role;
 
 CREATE TABLE IF NOT EXISTS public.price_quality_anomaly_investigations (
   anomaly_key VARCHAR(160) PRIMARY KEY,
@@ -119,36 +126,43 @@ CREATE INDEX IF NOT EXISTS idx_pq_anomaly_inv_product
 ALTER TABLE public.price_quality_anomaly_investigations ENABLE ROW LEVEL SECURITY;
 
 DO $$
+DECLARE
+  pol RECORD;
 BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_policies
-    WHERE schemaname = 'public'
-      AND tablename = 'price_quality_anomaly_investigations'
-      AND policyname = 'Admins can manage quality investigations'
-  ) THEN
-    CREATE POLICY "Admins can manage quality investigations"
-      ON public.price_quality_anomaly_investigations
-      FOR ALL
-      TO authenticated
-      USING (
-        EXISTS (
-          SELECT 1 FROM public.profiles
-          WHERE profiles.id = auth.uid()
-            AND profiles.role = 'admin'
-        )
-      )
-      WITH CHECK (
-        EXISTS (
-          SELECT 1 FROM public.profiles
-          WHERE profiles.id = auth.uid()
-            AND profiles.role = 'admin'
-        )
-      );
-  END IF;
+  FOR pol IN
+    SELECT policyname FROM pg_policies
+    WHERE schemaname = 'public' AND tablename = 'price_quality_anomaly_investigations'
+  LOOP
+    EXECUTE format('DROP POLICY IF EXISTS %I ON public.price_quality_anomaly_investigations', pol.policyname);
+  END LOOP;
 END $$;
 
--- =========================================================================
--- ROLLBACK (Sigur, fără impact asupra datelor catalogului sau istoricului):
---   DROP TABLE IF EXISTS public.price_quality_anomaly_investigations;
---   DROP TABLE IF EXISTS public.price_quality_monitoring_runs;
--- =========================================================================
+CREATE POLICY "Admins can manage quality investigations"
+  ON public.price_quality_anomaly_investigations
+  FOR ALL
+  TO authenticated
+  USING (
+    EXISTS (
+      SELECT 1 FROM public.profiles
+      WHERE profiles.id = auth.uid()
+        AND profiles.role = 'admin'
+    )
+  )
+  WITH CHECK (
+    EXISTS (
+      SELECT 1 FROM public.profiles
+      WHERE profiles.id = auth.uid()
+        AND profiles.role = 'admin'
+    )
+  );
+
+CREATE POLICY "Service role full access quality investigations"
+  ON public.price_quality_anomaly_investigations
+  FOR ALL
+  TO service_role
+  USING (true)
+  WITH CHECK (true);
+
+REVOKE ALL ON TABLE public.price_quality_anomaly_investigations FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.price_quality_anomaly_investigations TO authenticated;
+GRANT ALL ON TABLE public.price_quality_anomaly_investigations TO service_role;

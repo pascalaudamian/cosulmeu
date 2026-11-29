@@ -16,6 +16,7 @@ import {
   type LocalDashboardSnapshot
 } from './services/DashboardDataService.js';
 import { Navbar } from './components/Navbar.js';
+import type { ProfileTab } from './components/ProfileView.js';
 import { MobileNav } from './components/MobileNav.js';
 import { DashboardView } from './components/DashboardView.js';
 import { Footer } from './components/Footer.js';
@@ -118,7 +119,8 @@ import {
   ProductOffer,
   Store,
   ThemeMode,
-  PersonalBudgetSettings
+  PersonalBudgetSettings,
+  LoyaltyCard
 } from './types.js';
 import {
   buildCanonicalAliasIndex,
@@ -182,6 +184,7 @@ export default function App() {
   const [dashboardImportResult, setDashboardImportResult] = useState<DashboardImportResult | null>(null);
   const [dataWriteError, setDataWriteError] = useState<string | null>(null);
   const [currentTab, setCurrentTab] = useState<string>('dashboard');
+  const [profileInitialTab, setProfileInitialTab] = useState<ProfileTab>('profile');
   const [activeLegalRoute, setActiveLegalRoute] = useState<LegalRoutePath | null>(() =>
     typeof window !== 'undefined' ? resolveLegalRouteFromPath(window.location.pathname) : null
   );
@@ -503,6 +506,7 @@ export default function App() {
           preferredStores: Array.isArray(preferences.preferredStores) ? preferences.preferredStores : ['lidl', 'kaufland', 'carrefour', 'auchan'],
           defaultTransportCostEstimate: typeof preferences.defaultTransportCostEstimate === 'number' ? preferences.defaultTransportCostEstimate : 12,
           useLoyaltyCards: typeof preferences.useLoyaltyCards === 'boolean' ? preferences.useLoyaltyCards : true,
+          loyaltyCards: Array.isArray(preferences.loyaltyCards) ? (preferences.loyaltyCards as LoyaltyCard[]) : [],
           monthlyBudget: budgetSettings?.monthlyBudget ?? (typeof preferences.monthlyBudget === 'number' ? preferences.monthlyBudget : null),
           weeklyBudget: budgetSettings?.weeklyBudget ?? (typeof preferences.weeklyBudget === 'number' ? preferences.weeklyBudget : null),
           budgetAlertThresholdPct: budgetSettings?.alertThresholdPct ?? (typeof preferences.budgetAlertThresholdPct === 'number' ? preferences.budgetAlertThresholdPct : 80),
@@ -625,6 +629,7 @@ export default function App() {
           preferredStores: updatedProfile.preferredStores,
           defaultTransportCostEstimate: updatedProfile.defaultTransportCostEstimate,
           useLoyaltyCards: updatedProfile.useLoyaltyCards,
+          loyaltyCards: updatedProfile.loyaltyCards || [],
           ...(dashboardData ? {
             trackedProductIds: dashboardData.trackedProductIds,
             localHistoryImportedAt: dashboardData.localDataImportedAt
@@ -657,6 +662,21 @@ export default function App() {
       }
     },
     [user]
+  );
+
+  const handleSaveLoyaltyCards = useCallback(
+    async (nextCards: LoyaltyCard[]) => {
+      setUserProfile(prev => {
+        const updated: UserProfile = {
+          ...prev,
+          useLoyaltyCards: nextCards.length > 0 ? true : prev.useLoyaltyCards,
+          loyaltyCards: nextCards
+        };
+        StorageService.saveUserProfile(updated);
+        return updated;
+      });
+    },
+    []
   );
 
   // Accept shared shopping list invite link (?invite=...) when authenticated
@@ -993,8 +1013,11 @@ export default function App() {
     window.history.pushState({}, '', url.toString());
   };
 
-  const handleSelectTab = (tab: string) => {
+  const handleSelectTab = (tab: string, profileTabOverride?: ProfileTab) => {
     setActiveLegalRoute(null);
+    if (tab === 'profile') {
+      setProfileInitialTab(profileTabOverride || 'profile');
+    }
     if (tab === 'admin-sources' && !isAdmin) {
       const fallbackTab = user ? 'profile' : 'auth';
       setCurrentTab(fallbackTab);
@@ -1358,6 +1381,8 @@ export default function App() {
         themeMode={themeMode}
         isDarkMode={isDarkMode}
         onChangeTheme={handleChangeTheme}
+        loyaltyCardsCount={userProfile.loyaltyCards?.length || 0}
+        onOpenLoyaltyCards={() => handleSelectTab('profile', 'loyalty')}
       />
 
       {/* Main Content Area */}
@@ -1559,10 +1584,12 @@ export default function App() {
                   onChangeTheme={handleChangeTheme}
                   onOpenCookieSettings={() => setShowCookieModal(true)}
                   onNavigateLegal={handleNavigateToLegalRoute}
+                  initialTab={profileInitialTab}
                   receipts={dashboardReceipts}
                   catalogProducts={catalogProducts}
                   accessToken={session?.access_token}
                   onSaveBudgetSettings={handleSaveBudgetSettings}
+                  onSaveLoyaltyCards={handleSaveLoyaltyCards}
                 />
               )}
             </>

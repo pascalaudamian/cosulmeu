@@ -470,6 +470,9 @@ export const AdminAddRetailerModal: React.FC<AdminAddRetailerModalProps> = ({
                       <option value="html">HTML</option>
                       <option value="pdf">PDF</option>
                       <option value="api">API</option>
+                      <option value="json">JSON</option>
+                      <option value="csv">CSV</option>
+                      <option value="xml">XML</option>
                     </select>
                   </div>
                 </div>

@@ -1,14 +1,10 @@
 -- =========================================================================
--- PROPOSED MIGRATION (UNAPPLIED IN PRODUCTION) — FAZA 2: HUMAN REVIEW PANEL
--- =========================================================================
--- ATENȚIE: Această migrare NU este executată automat în producție.
--- Ea documentează structura aditivă recomandată pentru stocarea deciziilor
--- de Human Review asupra candidaților Shadow Matching, fără a suprascrie
--- rândurile existente din `product_match_candidates` și fără a modifica
--- `products`, `canonical_product_id`, `product_offers` sau `price_observations`.
+-- MIGRARE 018: SHADOW HUMAN REVIEW & AUDIT TRAIL (FAZA 2)
+-- Creează tabelele dedicate pentru deciziile Human Review fără a modifica
+-- `products`, `product_offers` sau `price_observations`, cu RLS strict server-only.
 -- =========================================================================
 
-CREATE TABLE IF NOT EXISTS shadow_match_reviews (
+CREATE TABLE IF NOT EXISTS public.shadow_match_reviews (
   candidate_id VARCHAR(64) PRIMARY KEY,
   source_product_id VARCHAR(64) NOT NULL,
   target_product_id VARCHAR(64) NOT NULL,
@@ -39,14 +35,14 @@ CREATE TABLE IF NOT EXISTS shadow_match_reviews (
 );
 
 CREATE INDEX IF NOT EXISTS idx_shadow_match_reviews_status
-  ON shadow_match_reviews (review_status, updated_at DESC);
+  ON public.shadow_match_reviews (review_status, updated_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_shadow_match_reviews_retailers
-  ON shadow_match_reviews (source_retailer, target_retailer);
+  ON public.shadow_match_reviews (source_retailer, target_retailer);
 
-CREATE TABLE IF NOT EXISTS shadow_match_review_audit (
+CREATE TABLE IF NOT EXISTS public.shadow_match_review_audit (
   id VARCHAR(80) PRIMARY KEY,
-  candidate_id VARCHAR(64) NOT NULL REFERENCES shadow_match_reviews(candidate_id) ON DELETE RESTRICT,
+  candidate_id VARCHAR(64) NOT NULL REFERENCES public.shadow_match_reviews(candidate_id) ON DELETE RESTRICT,
   previous_status VARCHAR(40) NOT NULL,
   new_status VARCHAR(40) NOT NULL,
   reviewer_id VARCHAR(128) NOT NULL,
@@ -58,4 +54,29 @@ CREATE TABLE IF NOT EXISTS shadow_match_review_audit (
 );
 
 CREATE INDEX IF NOT EXISTS idx_shadow_match_review_audit_candidate
-  ON shadow_match_review_audit (candidate_id, created_at DESC);
+  ON public.shadow_match_review_audit (candidate_id, created_at DESC);
+
+ALTER TABLE public.shadow_match_reviews ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.shadow_match_review_audit ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS shadow_match_reviews_service_role_all ON public.shadow_match_reviews;
+CREATE POLICY shadow_match_reviews_service_role_all
+  ON public.shadow_match_reviews
+  FOR ALL
+  TO service_role
+  USING (true)
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS shadow_match_review_audit_service_role_all ON public.shadow_match_review_audit;
+CREATE POLICY shadow_match_review_audit_service_role_all
+  ON public.shadow_match_review_audit
+  FOR ALL
+  TO service_role
+  USING (true)
+  WITH CHECK (true);
+
+REVOKE ALL ON TABLE public.shadow_match_reviews FROM PUBLIC, anon, authenticated;
+GRANT ALL ON TABLE public.shadow_match_reviews TO service_role;
+
+REVOKE ALL ON TABLE public.shadow_match_review_audit FROM PUBLIC, anon, authenticated;
+GRANT ALL ON TABLE public.shadow_match_review_audit TO service_role;
