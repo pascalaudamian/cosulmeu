@@ -27,16 +27,22 @@ const { Pool } = pg;
 
 function resolveDatabaseConnectionString(): { connectionString: string; source: string } | null {
   const candidates: Array<{ key: string; val: string | undefined }> = [
-    { key: 'SUPABASE_DB_URL', val: process.env.SUPABASE_DB_URL },
+    { key: 'DIRECT_URL', val: process.env.DIRECT_URL },
     { key: 'POSTGRES_URL_NON_POOLING', val: process.env.POSTGRES_URL_NON_POOLING },
-    { key: 'POSTGRES_PRISMA_URL', val: process.env.POSTGRES_PRISMA_URL },
+    { key: 'SUPABASE_DB_URL', val: process.env.SUPABASE_DB_URL },
+    { key: 'DATABASE_URL', val: process.env.DATABASE_URL },
     { key: 'POSTGRES_URL', val: process.env.POSTGRES_URL },
-    { key: 'DATABASE_URL', val: process.env.DATABASE_URL }
+    { key: 'POSTGRES_PRISMA_URL', val: process.env.POSTGRES_PRISMA_URL }
   ];
 
   for (const c of candidates) {
     const raw = (c.val || '').trim();
     if (raw) {
+      if (raw.includes(':6543')) {
+        console.warn(
+          `⚠️ [advisory-lock] ${c.key} indică portul 6543 (transaction pooler). Pentru pg_advisory_lock fiabil se recomandă DIRECT_URL / POSTGRES_URL_NON_POOLING (port 5432).`
+        );
+      }
       return { connectionString: raw, source: c.key };
     }
   }

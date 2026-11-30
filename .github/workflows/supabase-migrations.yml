@@ -1,5 +1,5 @@
-# Workflow dedicat Supabase CLI pentru:
-#   1. Pull Request-uri care modifică migrări SQL: verificare paritate SHA-256 + dry-run pe staging (read-only)
+# Workflow dedicat Supabase CLI integrat cu secretele Vercel (Preview/Staging & Production):
+#   1. Pull Request-uri care modifică migrări SQL: verificare paritate SHA-256 + dry-run pe staging
 #   2. Execuție manuală controlată (workflow_dispatch) pe staging/production cu advisory lock, verificare checksum și validări post-deploy
 
 name: Supabase CLI Database Migrations
@@ -14,11 +14,12 @@ on:
       - 'supabase/**'
       - 'scripts/supabase-locked-migrate.ts'
       - 'scripts/post-deploy-validate.ts'
+      - 'scripts/ci-export-vercel-env.ts'
       - '.github/workflows/supabase-migrations.yml'
   workflow_dispatch:
     inputs:
       target_environment:
-        description: 'Mediul țintă pentru aplicarea migrărilor SQL'
+        description: 'Mediul țintă pentru aplicarea migrărilor SQL (corespunde Vercel Preview=staging sau Production)'
         required: true
         type: choice
         default: staging
@@ -62,16 +63,34 @@ jobs:
           NODE_ENV: test
           COSUL_MEU_ISOLATED_TEST: '1'
         run: NODE_ENV=test tsx --test tests/faza11-migrations-and-activation.test.ts tests/faza7-1-security-closure.test.ts
-      - name: Staging Supabase CLI Dry-Run & Checksum Drift Check
-        if: ${{ secrets.STAGING_DATABASE_URL != '' }}
+      - name: Load Staging/Preview DB secrets from Vercel (if available)
         env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
           DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
-          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-          SUPABASE_PROJECT_REF: ${{ secrets.STAGING_SUPABASE_PROJECT_REF }}
-          SUPABASE_DB_PASSWORD: ${{ secrets.STAGING_SUPABASE_DB_PASSWORD }}
         run: |
-          bun run db:migrate:status
-          bun run db:supabase:migrate -- --dry-run
+          if [ -z "$DATABASE_URL" ] && [ -n "$VERCEL_TOKEN" ] && [ -n "$VERCEL_ORG_ID" ] && [ -n "$VERCEL_PROJECT_ID" ]; then
+            npx --yes vercel@latest pull --yes --environment=preview --token="$VERCEL_TOKEN" >/dev/null
+            npx --yes vercel@latest env pull .vercel/.env.ci.local --environment=preview --yes --token="$VERCEL_TOKEN" >/dev/null
+            tsx scripts/ci-export-vercel-env.ts .vercel/.env.ci.local
+          fi
+      - name: Staging Supabase CLI Dry-Run & Checksum Drift Check
+        env:
+          DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL || env.DATABASE_URL }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN || env.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.STAGING_SUPABASE_PROJECT_REF || env.SUPABASE_PROJECT_REF }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.STAGING_SUPABASE_DB_PASSWORD || env.SUPABASE_DB_PASSWORD }}
+        run: |
+          if [ -n "$DIRECT_URL$POSTGRES_URL_NON_POOLING$SUPABASE_DB_URL$DATABASE_URL$POSTGRES_URL" ]; then
+            bun run db:migrate:status
+            bun run db:supabase:migrate -- --dry-run
+          else
+            echo "SKIPPED: Nici STAGING_DATABASE_URL, nici VERCEL_TOKEN (Preview) nu sunt disponibile pentru dry-run live."
+          fi
+      - name: Cleanup ephemeral Vercel env workspace
+        if: always()
+        run: rm -rf .vercel
 
   manual-supabase-migrate:
     if: github.event_name == 'workflow_dispatch'
@@ -98,6 +117,22 @@ jobs:
         run: |
           bun run db:migrate:verify
           bun run db:supabase:verify
+      - name: Pull target environment secrets from Vercel (${{ inputs.target_environment }})
+        env:
+          TARGET_ENV: ${{ inputs.target_environment }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          if [ -n "$VERCEL_TOKEN" ] && [ -n "$VERCEL_ORG_ID" ] && [ -n "$VERCEL_PROJECT_ID" ]; then
+            VERCEL_ENV="preview"
+            if [ "$TARGET_ENV" = "production" ]; then
+              VERCEL_ENV="production"
+            fi
+            npx --yes vercel@latest pull --yes --environment="$VERCEL_ENV" --token="$VERCEL_TOKEN" >/dev/null
+            npx --yes vercel@latest env pull .vercel/.env.ci.local --environment="$VERCEL_ENV" --yes --token="$VERCEL_TOKEN" >/dev/null
+            tsx scripts/ci-export-vercel-env.ts .vercel/.env.ci.local
+          fi
       - name: Execute Supabase CLI Migrations (Advisory Lock + Checksum Verification)
         env:
           TARGET_ENV: ${{ inputs.target_environment }}
@@ -105,24 +140,24 @@ jobs:
           VERIFY_ONLY: ${{ inputs.verify_only }}
           STAGING_DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
           PRODUCTION_DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
-          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN || env.SUPABASE_ACCESS_TOKEN }}
           STAGING_SUPABASE_PROJECT_REF: ${{ secrets.STAGING_SUPABASE_PROJECT_REF }}
           PRODUCTION_SUPABASE_PROJECT_REF: ${{ secrets.PRODUCTION_SUPABASE_PROJECT_REF }}
           STAGING_SUPABASE_DB_PASSWORD: ${{ secrets.STAGING_SUPABASE_DB_PASSWORD }}
           PRODUCTION_SUPABASE_DB_PASSWORD: ${{ secrets.PRODUCTION_SUPABASE_DB_PASSWORD }}
         run: |
           if [ "$TARGET_ENV" = "production" ]; then
-            export DATABASE_URL="$PRODUCTION_DATABASE_URL"
-            export SUPABASE_PROJECT_REF="$PRODUCTION_SUPABASE_PROJECT_REF"
-            export SUPABASE_DB_PASSWORD="$PRODUCTION_SUPABASE_DB_PASSWORD"
+            export DATABASE_URL="${PRODUCTION_DATABASE_URL:-$DATABASE_URL}"
+            export SUPABASE_PROJECT_REF="${PRODUCTION_SUPABASE_PROJECT_REF:-$SUPABASE_PROJECT_REF}"
+            export SUPABASE_DB_PASSWORD="${PRODUCTION_SUPABASE_DB_PASSWORD:-$SUPABASE_DB_PASSWORD}"
           else
-            export DATABASE_URL="$STAGING_DATABASE_URL"
-            export SUPABASE_PROJECT_REF="$STAGING_SUPABASE_PROJECT_REF"
-            export SUPABASE_DB_PASSWORD="$STAGING_SUPABASE_DB_PASSWORD"
+            export DATABASE_URL="${STAGING_DATABASE_URL:-$DATABASE_URL}"
+            export SUPABASE_PROJECT_REF="${STAGING_SUPABASE_PROJECT_REF:-$SUPABASE_PROJECT_REF}"
+            export SUPABASE_DB_PASSWORD="${STAGING_SUPABASE_DB_PASSWORD:-$SUPABASE_DB_PASSWORD}"
           fi
 
-          if [ -z "$DATABASE_URL" ]; then
-            echo "ERROR: Lipsește secretul DATABASE_URL pentru environment-ul $TARGET_ENV."
+          if [ -z "$DIRECT_URL$POSTGRES_URL_NON_POOLING$SUPABASE_DB_URL$DATABASE_URL$POSTGRES_URL" ]; then
+            echo "ERROR: Nu s-au găsit credențiale PostgreSQL nici din GitHub Secrets, nici prin Vercel ($TARGET_ENV)."
             exit 1
           fi
 
@@ -144,10 +179,13 @@ jobs:
           PRODUCTION_HEALTH_URL: ${{ secrets.PRODUCTION_HEALTH_URL }}
         run: |
           if [ "$TARGET_ENV" = "production" ]; then
-            export DATABASE_URL="$PRODUCTION_DATABASE_URL"
-            export DEPLOY_URL="$PRODUCTION_HEALTH_URL"
+            export DATABASE_URL="${PRODUCTION_DATABASE_URL:-$DATABASE_URL}"
+            export DEPLOY_URL="${PRODUCTION_HEALTH_URL:-$APP_URL}"
           else
-            export DATABASE_URL="$STAGING_DATABASE_URL"
-            export DEPLOY_URL="$STAGING_HEALTH_URL"
+            export DATABASE_URL="${STAGING_DATABASE_URL:-$DATABASE_URL}"
+            export DEPLOY_URL="${STAGING_HEALTH_URL:-$APP_URL}"
           fi
           bun run deploy:validate -- --require-db
+      - name: Cleanup ephemeral Vercel env workspace
+        if: always()
+        run: rm -rf .vercel

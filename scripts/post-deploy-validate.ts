@@ -43,11 +43,12 @@ function resolveTargetBaseUrl(): string | null {
 
 function resolveDatabaseConnectionString(): string | null {
   const candidates = [
-    process.env.SUPABASE_DB_URL,
+    process.env.DIRECT_URL,
     process.env.POSTGRES_URL_NON_POOLING,
-    process.env.POSTGRES_PRISMA_URL,
+    process.env.SUPABASE_DB_URL,
+    process.env.DATABASE_URL,
     process.env.POSTGRES_URL,
-    process.env.DATABASE_URL
+    process.env.POSTGRES_PRISMA_URL
   ];
   for (const val of candidates) {
     if (val && val.trim()) return val.trim();

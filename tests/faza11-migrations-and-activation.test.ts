@@ -482,4 +482,56 @@ describe('FAZA 11 – Migrări Versionate Automate, Security Closure & Activare 
       /Timeout.*advisory lock/i
     );
   });
+
+  it('11.6 Vercel Env Bridge (ci-export-vercel-env): maschează secretele, filtrează allowlist și șterge fișierul temporar', async () => {
+    const os = await import('node:os');
+    const { exportPulledVercelEnv } = await import('../scripts/ci-export-vercel-env.ts');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosul-vercel-env-'));
+    const envFile = path.join(tmpDir, '.env.preview.local');
+    const githubEnvFile = path.join(tmpDir, 'github_env.txt');
+
+    fs.writeFileSync(
+      envFile,
+      [
+        'POSTGRES_URL_NON_POOLING="postgresql://postgres:super_secret_pw@db.example.supabase.co:5432/postgres"',
+        'SUPABASE_SERVICE_ROLE_KEY="eyJ_service_role_secret_token"',
+        'UNRELATED_SECRET_VAR="should_not_export"',
+        'ADMIN_API_KEY="should_not_export_to_github_env"',
+        'DATABASE_URL="postgresql://override_should_be_skipped@localhost:5432/db"'
+      ].join('\n'),
+      'utf8'
+    );
+    fs.writeFileSync(githubEnvFile, '', 'utf8');
+
+    const masked: string[] = [];
+    try {
+      const res = exportPulledVercelEnv({
+        envFilePath: envFile,
+        githubEnvPath: githubEnvFile,
+        existingEnv: {
+          DATABASE_URL: 'postgresql://explicit_github_secret@localhost:5432/db'
+        },
+        emitMask: v => masked.push(v),
+        deleteAfter: true
+      });
+
+      assert.equal(fs.existsSync(envFile), false, 'Fișierul temporar .env descărcat din Vercel trebuie șters automat');
+      assert.ok(res.exportedKeys.includes('POSTGRES_URL_NON_POOLING'));
+      assert.ok(res.exportedKeys.includes('SUPABASE_SERVICE_ROLE_KEY'));
+      assert.equal(res.exportedKeys.includes('DATABASE_URL'), false, 'Secretul explicit din GitHub nu trebuie suprascris');
+      assert.equal(res.exportedKeys.includes('UNRELATED_SECRET_VAR'), false);
+      assert.equal(res.exportedKeys.includes('ADMIN_API_KEY'), false);
+      assert.ok(masked.some(m => m.includes('super_secret_pw')), 'Valorile sensibile trebuie mascate via ::add-mask::');
+
+      const outEnv = fs.readFileSync(githubEnvFile, 'utf8');
+      assert.ok(outEnv.includes('POSTGRES_URL_NON_POOLING<<'));
+      assert.equal(outEnv.includes('UNRELATED_SECRET_VAR'), false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    const ciYml = fs.readFileSync(path.resolve('.github/workflows/npm-publish-github-packages.yml'), 'utf8');
+    assert.ok(ciYml.includes('vercel@latest env pull'));
+    assert.ok(ciYml.includes('scripts/ci-export-vercel-env.ts'));
+  });
 });
