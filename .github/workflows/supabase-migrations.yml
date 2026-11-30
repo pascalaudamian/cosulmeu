@@ -1,0 +1,153 @@
+# Workflow dedicat Supabase CLI pentru:
+#   1. Pull Request-uri care modifică migrări SQL: verificare paritate SHA-256 + dry-run pe staging (read-only)
+#   2. Execuție manuală controlată (workflow_dispatch) pe staging/production cu advisory lock, verificare checksum și validări post-deploy
+
+name: Supabase CLI Database Migrations
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/db/migrations/**'
+      - 'src/db/schema.sql'
+      - 'src/db/migrationRunner.ts'
+      - 'supabase/**'
+      - 'scripts/supabase-locked-migrate.ts'
+      - 'scripts/post-deploy-validate.ts'
+      - '.github/workflows/supabase-migrations.yml'
+  workflow_dispatch:
+    inputs:
+      target_environment:
+        description: 'Mediul țintă pentru aplicarea migrărilor SQL'
+        required: true
+        type: choice
+        default: staging
+        options:
+          - staging
+          - production
+      dry_run:
+        description: 'Rulează exclusiv verificare dry-run fără modificarea schemei live'
+        required: true
+        type: boolean
+        default: true
+      verify_only:
+        description: 'Verifică exclusiv checksum-urile și starea RLS/trigger fără a împinge migrări noi'
+        required: true
+        type: boolean
+        default: false
+
+jobs:
+  pr-migration-audit:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      - name: Install dependencies (bun.lock)
+        run: bun install --frozen-lockfile
+      - name: Verify migration manifest & Supabase CLI SHA-256 checksum parity
+        run: |
+          bun run db:migrate:verify
+          bun run db:supabase:verify
+      - name: Run migration & security unit tests
+        env:
+          NODE_ENV: test
+          COSUL_MEU_ISOLATED_TEST: '1'
+        run: NODE_ENV=test tsx --test tests/faza11-migrations-and-activation.test.ts tests/faza7-1-security-closure.test.ts
+      - name: Staging Supabase CLI Dry-Run & Checksum Drift Check
+        if: ${{ secrets.STAGING_DATABASE_URL != '' }}
+        env:
+          DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.STAGING_SUPABASE_PROJECT_REF }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.STAGING_SUPABASE_DB_PASSWORD }}
+        run: |
+          bun run db:migrate:status
+          bun run db:supabase:migrate -- --dry-run
+
+  manual-supabase-migrate:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.target_environment }}
+    # Serializare strictă pe mediul țintă (dublată de PostgreSQL pg_advisory_lock 804110291)
+    concurrency:
+      group: cosul-meu-db-${{ inputs.target_environment }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      - name: Install dependencies (bun.lock)
+        run: bun install --frozen-lockfile
+      - name: Static checksum & manifest gate
+        run: |
+          bun run db:migrate:verify
+          bun run db:supabase:verify
+      - name: Execute Supabase CLI Migrations (Advisory Lock + Checksum Verification)
+        env:
+          TARGET_ENV: ${{ inputs.target_environment }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          VERIFY_ONLY: ${{ inputs.verify_only }}
+          STAGING_DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+          PRODUCTION_DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          STAGING_SUPABASE_PROJECT_REF: ${{ secrets.STAGING_SUPABASE_PROJECT_REF }}
+          PRODUCTION_SUPABASE_PROJECT_REF: ${{ secrets.PRODUCTION_SUPABASE_PROJECT_REF }}
+          STAGING_SUPABASE_DB_PASSWORD: ${{ secrets.STAGING_SUPABASE_DB_PASSWORD }}
+          PRODUCTION_SUPABASE_DB_PASSWORD: ${{ secrets.PRODUCTION_SUPABASE_DB_PASSWORD }}
+        run: |
+          if [ "$TARGET_ENV" = "production" ]; then
+            export DATABASE_URL="$PRODUCTION_DATABASE_URL"
+            export SUPABASE_PROJECT_REF="$PRODUCTION_SUPABASE_PROJECT_REF"
+            export SUPABASE_DB_PASSWORD="$PRODUCTION_SUPABASE_DB_PASSWORD"
+          else
+            export DATABASE_URL="$STAGING_DATABASE_URL"
+            export SUPABASE_PROJECT_REF="$STAGING_SUPABASE_PROJECT_REF"
+            export SUPABASE_DB_PASSWORD="$STAGING_SUPABASE_DB_PASSWORD"
+          fi
+
+          if [ -z "$DATABASE_URL" ]; then
+            echo "ERROR: Lipsește secretul DATABASE_URL pentru environment-ul $TARGET_ENV."
+            exit 1
+          fi
+
+          if [ "$VERIFY_ONLY" = "true" ]; then
+            bun run db:supabase:verify -- --live
+          elif [ "$DRY_RUN" = "true" ]; then
+            bun run db:supabase:migrate -- --dry-run
+          else
+            bun run db:supabase:migrate
+            bun run db:supabase:verify -- --live
+          fi
+      - name: Post-Deploy Database & Endpoint Validation
+        if: ${{ inputs.dry_run == false && inputs.verify_only == false }}
+        env:
+          TARGET_ENV: ${{ inputs.target_environment }}
+          STAGING_DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+          PRODUCTION_DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
+          STAGING_HEALTH_URL: ${{ secrets.STAGING_HEALTH_URL }}
+          PRODUCTION_HEALTH_URL: ${{ secrets.PRODUCTION_HEALTH_URL }}
+        run: |
+          if [ "$TARGET_ENV" = "production" ]; then
+            export DATABASE_URL="$PRODUCTION_DATABASE_URL"
+            export DEPLOY_URL="$PRODUCTION_HEALTH_URL"
+          else
+            export DATABASE_URL="$STAGING_DATABASE_URL"
+            export DEPLOY_URL="$STAGING_HEALTH_URL"
+          fi
+          bun run deploy:validate -- --require-db

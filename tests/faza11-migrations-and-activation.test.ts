@@ -10,14 +10,17 @@ import { afterEach, describe, it } from 'node:test';
 process.env.NODE_ENV = 'test';
 
 import {
+  acquireAdvisoryLock,
   CRITICAL_RLS_TABLES,
   loadMigrationsFromDisk,
   MIGRATION_ADVISORY_LOCK_ID,
   MIGRATION_MANIFEST,
+  releaseAdvisoryLock,
   resolveSqlIncludes,
   runMigrations,
   stripTopLevelTransactionControls,
   verifyPostMigrationDatabaseState,
+  verifySupabaseMigrationsSync,
   type MigrationClient
 } from '../src/db/migrationRunner.ts';
 import { DatabaseService } from '../src/db/index.ts';
@@ -50,9 +53,12 @@ function createMockMigrationClient(options: {
       const trimmed = sql.trim();
       executedSql.push(trimmed);
 
-      if (trimmed.startsWith(`SELECT pg_advisory_lock(${MIGRATION_ADVISORY_LOCK_ID})`)) {
+      if (
+        trimmed.startsWith(`SELECT pg_try_advisory_lock(${MIGRATION_ADVISORY_LOCK_ID})`) ||
+        trimmed.startsWith(`SELECT pg_advisory_lock(${MIGRATION_ADVISORY_LOCK_ID})`)
+      ) {
         lockCount++;
-        return { rows: [{ pg_advisory_lock: '' }] };
+        return { rows: [{ acquired: true, pg_advisory_lock: '' }] };
       }
       if (trimmed.startsWith(`SELECT pg_advisory_unlock(${MIGRATION_ADVISORY_LOCK_ID})`)) {
         lockCount--;
@@ -396,18 +402,84 @@ describe('FAZA 11 – Migrări Versionate Automate, Security Closure & Activare 
     assert.equal(res.partialModification, false);
   });
 
-  it('11.4 CI/CD workflow: integrează verificarea migrărilor, deploy staging/producție cu migrare înaintea codului și scan secrete bundle', () => {
+  it('11.4 CI/CD workflow: integrează verificarea migrărilor, Supabase CLI, deploy staging/producție cu migrare înaintea codului și scan secrete bundle', () => {
     const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'));
     assert.ok(pkg.scripts['db:migrate']);
     assert.ok(pkg.scripts['db:migrate:status']);
     assert.ok(pkg.scripts['db:migrate:verify']);
+    assert.ok(pkg.scripts['db:supabase:sync']);
+    assert.ok(pkg.scripts['db:supabase:verify']);
+    assert.ok(pkg.scripts['db:supabase:migrate']);
+    assert.ok(pkg.scripts['deploy:validate']);
 
     const ciYml = fs.readFileSync(path.resolve('.github/workflows/npm-publish-github-packages.yml'), 'utf8');
     assert.ok(ciYml.includes('bun run db:migrate:verify'));
+    assert.ok(ciYml.includes('bun run db:supabase:verify'));
+    assert.ok(ciYml.includes('bun run db:supabase:migrate'));
     assert.ok(ciYml.includes('bun run db:migrate'));
+    assert.ok(ciYml.includes('bun run deploy:validate'));
+    assert.ok(ciYml.includes('supabase/setup-cli@v1'));
+    assert.ok(ciYml.includes('concurrency:'));
     assert.ok(ciYml.includes('deploy-staging:'));
     assert.ok(ciYml.includes('deploy-production:'));
     assert.ok(ciYml.includes('environment: production'));
     assert.ok(ciYml.includes('SUPABASE_SERVICE_ROLE_KEY'));
+
+    const supaWf = fs.readFileSync(path.resolve('.github/workflows/supabase-migrations.yml'), 'utf8');
+    assert.ok(supaWf.includes('supabase/setup-cli@v1'));
+    assert.ok(supaWf.includes('bun run db:supabase:verify'));
+    assert.ok(supaWf.includes('bun run db:supabase:migrate'));
+    assert.ok(supaWf.includes('bun run deploy:validate'));
+    assert.ok(supaWf.includes('concurrency:'));
+    assert.ok(supaWf.includes('--dry-run'));
+  });
+
+  it('11.5 Supabase CLI migrations parity & advisory lock concurrency: paritate SHA-256, retry și timeout lock', async () => {
+    assert.equal(fs.existsSync(path.resolve('supabase/config.toml')), true);
+
+    const { migrations, issues } = verifySupabaseMigrationsSync(process.cwd());
+    assert.deepEqual(issues, [], `Paritatea supabase/migrations trebuie să fie fără erori: ${JSON.stringify(issues)}`);
+    assert.equal(migrations.length, MIGRATION_MANIFEST.length);
+
+    // Fiecare fișier din supabase/migrations nu trebuie să conțină \i sau top-level BEGIN;/COMMIT;
+    for (const mig of migrations) {
+      const sql = fs.readFileSync(path.resolve('supabase/migrations', mig.supabaseFilename), 'utf8');
+      assert.equal(/^\s*\\i(?:r)?\s+/m.test(sql), false, `${mig.supabaseFilename} nu trebuie să conțină \\i`);
+      assert.equal(/^\s*(BEGIN|COMMIT)\s*;/m.test(sql), false, `${mig.supabaseFilename} nu trebuie să conțină top-level BEGIN;/COMMIT;`);
+    }
+
+    // Advisory lock retry când prima tentativă e blocată de alt proces CI
+    let attempts = 0;
+    let unlocked = false;
+    const contendedClient: MigrationClient = {
+      async query(sql: string) {
+        if (sql.includes('pg_try_advisory_lock')) {
+          attempts++;
+          return { rows: [{ acquired: attempts >= 3 }] };
+        }
+        if (sql.includes('pg_advisory_unlock')) {
+          unlocked = true;
+          return { rows: [{ pg_advisory_unlock: true }] };
+        }
+        return { rows: [] };
+      }
+    };
+
+    await acquireAdvisoryLock(contendedClient, { timeoutMs: 1000, pollIntervalMs: 5 });
+    assert.equal(attempts, 3, 'Advisory lock trebuie să reîncerce până devine disponibil');
+    await releaseAdvisoryLock(contendedClient);
+    assert.equal(unlocked, true);
+
+    // Timeout dacă lock-ul rămâne ocupat
+    const alwaysBusyClient: MigrationClient = {
+      async query(sql: string) {
+        if (sql.includes('pg_try_advisory_lock')) return { rows: [{ acquired: false }] };
+        return { rows: [] };
+      }
+    };
+    await assert.rejects(
+      () => acquireAdvisoryLock(alwaysBusyClient, { timeoutMs: 25, pollIntervalMs: 5 }),
+      /Timeout.*advisory lock/i
+    );
   });
 });

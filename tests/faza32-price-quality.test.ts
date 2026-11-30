@@ -546,15 +546,24 @@ async function runTests() {
 
   // 26. Endpoint-urile HTTP /api/catalog/history/:id și /api/products/:id returnează clasificări & flaggedObservations
   {
+    const liveDaysAgoIso = (days: number) =>
+      new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     const testRoot: Product = { ...MILK_PRODUCT, id: 'p32-http-root' };
     const testObs: PriceObservation[] = [
-      makeObs({ id: 'http-1', productId: 'p32-http-root', price: 6.9, date: daysAgoIso(45), source: 'official_feed' }),
-      makeObs({ id: 'http-2', productId: 'p32-http-root', price: 7.1, date: daysAgoIso(3), source: 'verified' }),
-      makeObs({ id: 'http-eur', productId: 'p32-http-root', price: 1.4, currency: 'EUR', date: daysAgoIso(2), source: 'official_feed' }),
-      makeObs({ id: 'http-est', productId: 'p32-http-root', price: 2.0, date: daysAgoIso(1), source: 'estimated' })
+      makeObs({ id: 'http-1', productId: 'p32-http-root', price: 6.9, date: liveDaysAgoIso(45), source: 'official_feed' }),
+      makeObs({ id: 'http-2', productId: 'p32-http-root', price: 7.1, date: liveDaysAgoIso(3), source: 'verified' }),
+      makeObs({ id: 'http-eur', productId: 'p32-http-root', price: 1.4, currency: 'EUR', date: liveDaysAgoIso(2), source: 'official_feed' }),
+      makeObs({ id: 'http-est', productId: 'p32-http-root', price: 2.0, date: liveDaysAgoIso(1), source: 'estimated' })
     ];
     const testOffers: ProductOffer[] = [
-      makeOffer({ id: 'http-off', productId: 'p32-http-root', price: 6.89 })
+      makeOffer({
+        id: 'http-off',
+        productId: 'p32-http-root',
+        price: 6.89,
+        observationDate: liveDaysAgoIso(0),
+        lastChecked: new Date().toISOString(),
+        lastVerifiedAt: new Date().toISOString()
+      })
     ];
 
     const origGetAliasIdx = DatabaseService.getProductAliasIndex;

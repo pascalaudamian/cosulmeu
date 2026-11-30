@@ -1,0 +1,21 @@
+# Configurație Supabase CLI pentru Coșul Meu — Comparator Prețuri & Bonuri
+# Folosită în CI/CD (GitHub Actions + supabase/setup-cli) și dezvoltare locală.
+# Secretele (DB password, service role key, access token) NU se stochează aici.
+
+project_id = "cosul-meu"
+
+[api]
+enabled = true
+port = 54321
+schemas = ["public", "graphql_public"]
+extra_search_path = ["public", "extensions"]
+max_rows = 1000
+
+[db]
+port = 54322
+shadow_port = 54320
+major_version = 15
+
+[db.migrations]
+enabled = true
+schema_paths = []

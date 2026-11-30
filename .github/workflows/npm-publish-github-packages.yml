@@ -1,4 +1,4 @@
-# CI/CD pipeline aligned with bun.lock, versioned DB migrations, V1 tests, staging & gated production deploy
+# CI/CD pipeline aligned with bun.lock, Supabase CLI migrations (checksum + advisory lock), V1 tests, staging & gated production deploy
 
 name: CI & Automated Deploy Pipeline
 
@@ -9,6 +9,11 @@ on:
     branches: [main]
   release:
     types: [created]
+
+# Prevenire concurență între rulări consecutive pe același branch (dublat de pg_advisory_lock la nivel PostgreSQL)
+concurrency:
+  group: cosul-meu-deploy-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   verify:
@@ -21,12 +26,17 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
       - name: Install dependencies reproducibly (bun.lock)
         run: bun install --frozen-lockfile
       - name: TypeScript typecheck
         run: bun run lint
-      - name: Verify versioned SQL migration manifest & checksums
-        run: bun run db:migrate:verify
+      - name: Verify versioned SQL migration manifest & Supabase CLI SHA-256 parity
+        run: |
+          bun run db:migrate:verify
+          bun run db:supabase:verify
       - name: Production Vite build
         run: bun run build
       - name: Verify client bundle contains zero server secrets
@@ -40,13 +50,14 @@ jobs:
           NODE_ENV: test
           COSUL_MEU_ISOLATED_TEST: '1'
         run: bun run test
-      - name: Report live PostgreSQL test requirement (non-destructive)
+      - name: Report live PostgreSQL test & Supabase CLI status (non-destructive)
         if: always()
         run: |
           echo "=== Raport separat teste PostgreSQL LIVE ==="
           if [ -z "${{ secrets.STAGING_DATABASE_URL }}" ]; then
             echo "SKIPPED: STAGING_DATABASE_URL nu este configurat în CI; testele live PostgreSQL (RLS/triggeri) nu se execută pe producție."
           else
+            DATABASE_URL="${{ secrets.STAGING_DATABASE_URL }}" bun run db:supabase:migrate -- --dry-run
             DATABASE_URL="${{ secrets.STAGING_DATABASE_URL }}" NODE_ENV=test bun run test:live-pg
           fi
 
@@ -55,6 +66,9 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: staging
+    concurrency:
+      group: cosul-meu-db-staging
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -63,24 +77,44 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
       - name: Install dependencies reproducibly (bun.lock)
         run: bun install --frozen-lockfile
-      - name: Apply versioned SQL migrations on Staging DB (fail-fast)
+      - name: Apply SQL migrations via Supabase CLI with Advisory Lock & SHA-256 Checksum Check (Staging)
+        env:
+          DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.STAGING_SUPABASE_PROJECT_REF }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.STAGING_SUPABASE_DB_PASSWORD }}
         run: |
-          if [ -z "${{ secrets.STAGING_DATABASE_URL }}" ]; then
+          if [ -z "$DATABASE_URL" ]; then
             echo "SKIPPED: STAGING_DATABASE_URL nu este configurat în environment-ul staging."
           else
-            DATABASE_URL="${{ secrets.STAGING_DATABASE_URL }}" bun run db:migrate
-            DATABASE_URL="${{ secrets.STAGING_DATABASE_URL }}" bun run db:migrate:verify -- --live
-            DATABASE_URL="${{ secrets.STAGING_DATABASE_URL }}" NODE_ENV=test bun run test:live-pg
+            bun run db:supabase:migrate
+            bun run db:supabase:verify -- --live
+            NODE_ENV=test bun run test:live-pg
           fi
-      - name: Deploy Staging to Vercel (preview)
+      - name: Deploy Staging to Vercel (preview) & export URL
+        id: vercel_staging
         run: |
           if [ -z "${{ secrets.VERCEL_TOKEN }}" ] || [ -z "${{ secrets.VERCEL_ORG_ID }}" ] || [ -z "${{ secrets.VERCEL_PROJECT_ID }}" ]; then
             echo "SKIPPED: VERCEL_TOKEN / VERCEL_ORG_ID / VERCEL_PROJECT_ID nu sunt configurate pentru deploy automat staging."
           else
             npx --yes vercel@latest pull --yes --environment=preview --token="${{ secrets.VERCEL_TOKEN }}"
-            npx --yes vercel@latest deploy --prebuilt=false --token="${{ secrets.VERCEL_TOKEN }}"
+            DEPLOY_OUT=$(npx --yes vercel@latest deploy --prebuilt=false --token="${{ secrets.VERCEL_TOKEN }}")
+            echo "url=$DEPLOY_OUT" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Post-deploy Validation (Staging HTTP + Security Headers + DB RLS/Checksums)
+        env:
+          DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+          DEPLOY_URL: ${{ steps.vercel_staging.outputs.url || secrets.STAGING_HEALTH_URL }}
+        run: |
+          if [ -n "$DEPLOY_URL" ] || [ -n "$DATABASE_URL" ]; then
+            bun run deploy:validate
+          else
+            echo "SKIPPED: Niciun target Staging URL/DB configurat pentru validare post-deploy."
           fi
 
   deploy-production:
@@ -88,6 +122,9 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production
+    concurrency:
+      group: cosul-meu-db-production
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -96,27 +133,41 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
       - name: Install dependencies reproducibly (bun.lock)
         run: bun install --frozen-lockfile
-      - name: Apply versioned SQL migrations on Production DB BEFORE code activation (fail-fast)
+      - name: Apply SQL migrations via Supabase CLI with Advisory Lock & SHA-256 Checksums BEFORE rollout
+        env:
+          DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.PRODUCTION_SUPABASE_PROJECT_REF }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.PRODUCTION_SUPABASE_DB_PASSWORD }}
         run: |
-          if [ -z "${{ secrets.PRODUCTION_DATABASE_URL }}" ]; then
+          if [ -z "$DATABASE_URL" ]; then
             echo "SKIPPED: PRODUCTION_DATABASE_URL nu este configurat în GitHub environment 'production'."
             exit 0
           fi
-          DATABASE_URL="${{ secrets.PRODUCTION_DATABASE_URL }}" bun run db:migrate
-          DATABASE_URL="${{ secrets.PRODUCTION_DATABASE_URL }}" bun run db:migrate:verify -- --live
+          # fallback backward compatibility cu db:migrate documentat: ambele rulează advisory lock + SHA-256 checksum check
+          bun run db:supabase:migrate
+          bun run db:supabase:verify -- --live
       - name: Deploy Production to Vercel
+        id: vercel_prod
         run: |
           if [ -z "${{ secrets.VERCEL_TOKEN }}" ] || [ -z "${{ secrets.VERCEL_ORG_ID }}" ] || [ -z "${{ secrets.VERCEL_PROJECT_ID }}" ]; then
             echo "SKIPPED: VERCEL_TOKEN / VERCEL_ORG_ID / VERCEL_PROJECT_ID nu sunt configurate pentru deploy producție."
             exit 0
           fi
-          npx --yes vercel@latest deploy --prod --yes --token="${{ secrets.VERCEL_TOKEN }}"
-      - name: Post-deploy Production Smoke Check
+          PROD_URL=$(npx --yes vercel@latest deploy --prod --yes --token="${{ secrets.VERCEL_TOKEN }}")
+          echo "url=$PROD_URL" >> "$GITHUB_OUTPUT"
+      - name: Post-deploy Production Validation (HTTP + Auth Fail-Closed + CSP + DB RLS/Checksums)
+        env:
+          DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
+          DEPLOY_URL: ${{ secrets.PRODUCTION_HEALTH_URL || steps.vercel_prod.outputs.url }}
         run: |
-          if [ -n "${{ secrets.VERCEL_TOKEN }}" ] && [ -n "${{ secrets.PRODUCTION_HEALTH_URL }}" ]; then
-            curl -fsS "${{ secrets.PRODUCTION_HEALTH_URL }}"
+          if [ -n "$DEPLOY_URL" ] || [ -n "$DATABASE_URL" ]; then
+            bun run deploy:validate
           else
-            echo "SKIPPED: PRODUCTION_HEALTH_URL sau VERCEL_TOKEN neconfigurat pentru smoke check automat."
+            echo "SKIPPED: PRODUCTION_HEALTH_URL / PRODUCTION_DATABASE_URL neconfigurate pentru validare post-deploy."
           fi
