@@ -418,7 +418,9 @@ describe('FAZA 11 – Migrări Versionate Automate, Security Closure & Activare 
     assert.ok(ciYml.includes('bun run db:supabase:migrate'));
     assert.ok(ciYml.includes('bun run db:migrate'));
     assert.ok(ciYml.includes('bun run deploy:validate'));
-    assert.ok(ciYml.includes('supabase/setup-cli@v1'));
+    assert.ok(ciYml.includes('supabase/setup-cli@v3'));
+    assert.ok(ciYml.includes('actions/checkout@v6'));
+    assert.ok(ciYml.includes('actions/setup-node@v6'));
     assert.ok(ciYml.includes('concurrency:'));
     assert.ok(ciYml.includes('deploy-staging:'));
     assert.ok(ciYml.includes('deploy-production:'));
@@ -426,7 +428,9 @@ describe('FAZA 11 – Migrări Versionate Automate, Security Closure & Activare 
     assert.ok(ciYml.includes('SUPABASE_SERVICE_ROLE_KEY'));
 
     const supaWf = fs.readFileSync(path.resolve('.github/workflows/supabase-migrations.yml'), 'utf8');
-    assert.ok(supaWf.includes('supabase/setup-cli@v1'));
+    assert.ok(supaWf.includes('supabase/setup-cli@v3'));
+    assert.ok(supaWf.includes('actions/checkout@v6'));
+    assert.ok(supaWf.includes('actions/setup-node@v6'));
     assert.ok(supaWf.includes('bun run db:supabase:verify'));
     assert.ok(supaWf.includes('bun run db:supabase:migrate'));
     assert.ok(supaWf.includes('bun run deploy:validate'));

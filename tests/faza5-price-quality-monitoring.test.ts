@@ -743,12 +743,13 @@ async function runTests() {
         // Pregătim date curate în StorageService
         const liveNowIso = new Date().toISOString();
         const liveToday = liveNowIso.slice(0, 10);
+        const live5DaysAgo = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
         PriceQualityMonitoringService.resetMemoryState();
         for (const p of BASE_PRODUCTS) StorageService.addCustomProduct(p);
         StorageService.saveProductOffers([
           makeOffer({ id: 'http-o-ok', productId: 'f5-lapte', price: 7.4, observationDate: liveToday, lastChecked: liveNowIso, lastVerifiedAt: liveNowIso }),
-          makeOffer({ id: 'http-o-exp', productId: 'f5-lapte', storeId: 'kaufland', validUntil: D_5D_AGO, verificationStatus: 'verified', price: 6.5 }),
-          makeOffer({ id: 'http-o-zero', productId: 'f5-lapte', storeId: 'carrefour', price: 0 })
+          makeOffer({ id: 'http-o-exp', productId: 'f5-lapte', storeId: 'kaufland', validUntil: live5DaysAgo, observationDate: live5DaysAgo, lastChecked: liveNowIso, lastVerifiedAt: liveNowIso, verificationStatus: 'verified', price: 6.5 }),
+          makeOffer({ id: 'http-o-zero', productId: 'f5-lapte', storeId: 'carrefour', observationDate: liveToday, lastChecked: liveNowIso, lastVerifiedAt: liveNowIso, price: 0 })
         ]);
         StorageService.addPriceObservations([
           makeObs({ id: 'http-obs-1', productId: 'f5-lapte', price: 7.4, date: liveToday }),
